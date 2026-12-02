@@ -1,0 +1,41 @@
+# Local administration records and authentication caches
+desktop-data/
+evidence-*/
+sentinel-exports/
+.azure/
+.env
+.env.*
+*.state.json
+*.state.json.lock
+*.lock
+*.tmp
+client-onboarding.json
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+*.zip
+
+lighthouse-onboarding.*.json
+!lighthouse-onboarding.example.json
+
+lighthouse-onboard.isi.json
+
+# Local incomplete rule drafts (may contain private detection queries)
+*.rule-draft.json
+
+# Local review requests include private rule content
+*.review.json
+
+# Preview receipts contain private client names and run information
+*.preview.json
+
+# Local deployment receipts include private client selections and preview evidence
+*.deployment.json
+
+# Packaged exe build output, and the copy Build-Exe.cmd puts beside desktop-data
+build/
+dist/
+/Sentinel Workspace.exe
+*.spec
