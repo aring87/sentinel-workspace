@@ -59,8 +59,8 @@ NAVIGATION = dict(
              "Rule builder", "Create or edit a rule and submit it for a teammate's approval."),
     audit=("Audit", "Check a client's workspace", "activity",
            "Audit", "Choose a client and an audit: it reads that client's workspace and changes nothing."),
-    query=("Query clients", "One query, many clients", "search",
-           "Query clients", "Run one read-only KQL query on every client, or only the clients you tick."),
+    query=("Query clients", "Query or hunt everywhere", "search",
+           "Query clients", "Run one read-only query, or a whole hunt, on every client at once or only the ones you tick."),
     tuning=("Rule tuning", "Count alerts across clients", "shield",
             "Rule tuning", "Run a rule's query in many clients at once and see how many alerts it would have raised."),
     onboarding=("Onboarding", "Add a client to the library", "cloud",
@@ -506,7 +506,7 @@ class App:
         self.rule_builder = RuleBuilderPage(self, pages["builder"], DATA)
         self.audit_page = AuditPage(self, pages["audit"])  # After the Rules page: it lists the rule library's clients.
         self.onboarding_page = OnboardingPage(self, pages["onboarding"], DATA)  # After Rules too: it marks the library's.
-        self.query_page = QueryPage(self, pages["query"])  # After Rules too: it lists the library's clients.
+        self.query_page = QueryPage(self, pages["query"], DATA)  # After Rules too: it lists the library's clients.
         # Packed first so they keep their room; Tab reaches them after the page, as they read.
         self.footer_slot.lift(); self.statusbar.lift()
         self.last_page = None
@@ -1274,7 +1274,7 @@ class App:
             elif name == "builder": self.rule_builder.widgets["name"].focus_set()
             elif name == "audit": self.audit_page.client_box.focus_set()
             elif name == "onboarding": self.onboarding_page.search_entry.focus_set()
-            elif name == "query": self.query_page.text.focus_set()
+            elif name == "query": self.query_page.focus()
             elif name == "tuning": self.tuning_page.text.focus_set()
         except (tk.TclError, KeyError, AttributeError):
             pass

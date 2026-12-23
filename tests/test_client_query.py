@@ -1,4 +1,4 @@
-"""Query clients: one query across several clients, offline. Azure CLI is always a fake; nothing signs in."""
+"""Query clients: one query across several clients, offline. Azure CLI and Log Analytics are always a fake; nothing signs in."""
 import csv
 import json
 import os
@@ -15,11 +15,11 @@ from roomy_screen import roomy_screen, roomy_window
 from sentinel_app import client_query as fleet
 from sentinel_app import desktop_app as ui
 from sentinel_app import desktop_backend as backend
+from sentinel_app import log_analytics
 from sentinel_app import query_page
 from sentinel_app.auth_recovery import AuthenticationRequired
 from sentinel_app.desktop_backend import Session, Stop
 from sentinel_app.gov_onboarding import GOV_CLOUD
-from sentinel_app.query_runner import QueryFailed
 from sentinel_app.repository_catalog import catalog
 from sentinel_app.signin_process import QueryCancelled, run_query
 from test_query_runner import DENIED, MFA, SEMANTIC
@@ -56,31 +56,43 @@ class Azure:
         self.folder, self.answers, self.name = Path(folder), answers or {}, cloud
         self.calls, self.sent, self.lock = [], {}, threading.Lock()
         self.active = self.most = 0
+        self.urls, self.closing = [], threading.Event()
 
     def az(self, *args, timeout=None, cancel=None):
         with self.lock: self.calls.append(args)
-        if args[:2] == ("cloud", "show"): return {"name": self.name}
-        name = next(name for name, workspace in IDS.items() if workspace in args[args.index("--url") + 1])
+        return {"name": self.name} if args[:2] == ("cloud", "show") else {"accessToken": "token"}
+
+    def refresh_subscriptions(self): return [{"id": "sub", "tenantId": "tenant", "name": "Sub"}]
+
+    def send(self, url, token, payload, timeout):
+        """Log Analytics' side: what log_analytics.post returns. A Stop is Azure's own refusal, in its words."""
+        name = next(name for name, workspace in IDS.items() if workspace in url)
         with self.lock:
-            self.sent[name] = json.loads(Path(args[args.index("--body") + 1][1:]).read_text(encoding="ascii"))
+            self.urls.append(url); self.sent[name] = payload
             self.active += 1; self.most = max(self.most, self.active)
         try:
             answer = self.answers.get(name, table(["User", "Count"], [[name + "@example.com", 1]]))
-            if callable(answer): answer = answer(cancel)
+            if callable(answer): answer = answer(self)
+            if isinstance(answer, Stop) and not isinstance(answer, AuthenticationRequired): return 400, {}, str(answer)
             if isinstance(answer, Exception): raise answer
-            return answer
+            return 200, {}, json.dumps(answer)
         finally:
             with self.lock: self.active -= 1
 
 
-def wait_for_cancel(cancel):
-    assert cancel.wait(10), "never cancelled"
-    raise QueryCancelled()
+def never(azure):
+    """A query that hasn't answered when the test ends."""
+    azure.closing.wait(20)
+    raise OSError("closed")
 
 
 class Offline(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.azure = Azure(self.temp.name)
+        self.addCleanup(lambda: self.azure.closing.set())
+        p = patch.object(log_analytics.LogAnalytics.__init__, "__defaults__", (None, None, lambda *args: self.azure.send(*args)))
+        p.start(); self.addCleanup(p.stop)
 
     def run_on(self, names, answers=None, query="T", snapshot=None, limit=100, **options):
         self.azure = Azure(self.temp.name, answers)
@@ -116,14 +128,14 @@ class RunTests(Offline):
         self.assertEqual({result["status"] for result in found.values()}, {fleet.OK})
         self.assertEqual(self.azure.sent, {name: {"query": "T\n| where x == 1 // note\n| take 501", "timespan": "PT1H"}
                                            for name in "abc"})
-        self.assertEqual([call for call in self.azure.calls if call[0] != "rest"], [("cloud", "show")])  # Never switches account.
-        for call in self.azure.calls[1:]:
-            self.assertRegex(call[4], r"^https://api\.loganalytics\.io/v1/workspaces/[0-9a-f-]{36}/query$")
-        self.assertEqual(list(Path(self.temp.name).iterdir()), [])  # The request files are removed.
+        self.assertEqual([call[:2] for call in self.azure.calls],  # Once, however many clients; never switches account.
+                         [("cloud", "show"), ("account", "get-access-token")])
+        for url in self.azure.urls:
+            self.assertRegex(url, r"^https://api\.loganalytics\.io/v1/workspaces/[0-9a-f-]{36}/query$")
 
     def test_one_failure_stops_nothing_and_says_what_to_do(self):
         cases = {"No access": (Stop(DENIED), "Lighthouse"), "Table or column missing": (Stop(SEMANTIC), "isfuzzy"),
-                 "Timed out": (Stop("The operation timed out."), "shorter time range"),
+                 "Timed out": (TimeoutError("timed out"), "shorter time range"),
                  "Sign in needed": (AuthenticationRequired(MFA), "Sign in again on Connect"),
                  "Too many queries": (Stop("ERROR: Too Many Requests({})"), "Wait a minute"),
                  "Didn't run": (RuntimeError("disk full"), "disk full")}
@@ -145,7 +157,7 @@ class RunTests(Offline):
 
     def test_nothing_is_sent_from_an_azure_government_sign_in(self):
         rows = fleet.roster(library())[:1]
-        azure = Azure(self.temp.name, cloud=GOV_CLOUD)
+        azure = self.azure = Azure(self.temp.name, cloud=GOV_CLOUD)
         with self.assertRaisesRegex(Stop, "Azure Government"): fleet.run(azure, rows, "T", 3600, 100)
         self.assertEqual(azure.sent, {})
 
@@ -158,7 +170,7 @@ class RunTests(Offline):
 
     def test_several_at_a_time_up_to_the_limit(self):
         gate = threading.Barrier(2, timeout=10)  # Passes only when two queries are under way together.
-        def answer(cancel): gate.wait(); return table(["n"], [])
+        def answer(azure): gate.wait(); return table(["n"], [])
         self.run_on("abcf", dict.fromkeys("abcf", answer), workers=2)
         self.assertEqual(self.azure.most, 2)
 
@@ -167,7 +179,7 @@ class RunTests(Offline):
         def progress(target, result):
             states.append((target[0], result and result["status"]))
             if ("a", fleet.OK) in states and ("b", None) in states: cancel.set()
-        found = self.run_on("abc", {"b": wait_for_cancel}, cancel=cancel, progress=progress, workers=1)
+        found = self.run_on("abc", {"b": never}, cancel=cancel, progress=progress, workers=1)
         self.assertEqual([found[name]["status"] for name in "abc"], [fleet.OK, fleet.CANCELLED, fleet.CANCELLED])
         self.assertEqual(len(found["a"]["rows"]), 1)
         self.assertNotIn("c", self.azure.sent)  # It never started.
@@ -237,8 +249,10 @@ class PageTests(Offline):
         super().setUp()
         data = Path(self.temp.name)
         for p in (patch.object(ui, "DATA", data), patch.object(backend, "DATA", data),
-                  patch.object(ui, "create_handoff", return_value=None)):
+                  patch.object(ui, "create_handoff", return_value=None),
+                  patch.object(query_page.rule_tuning, "find_clients", side_effect=lambda *args: self.reached)):
             p.start(); self.addCleanup(p.stop)
+        self.reached = []  # What Lighthouse delegates, as find_clients says it.
         roomy_screen(self)
         self.root = tk.Tk(); self.root.withdraw(); self.app = ui.App(self.root); self.page = self.app.query_page
         self.addCleanup(self.close)
@@ -253,6 +267,7 @@ class PageTests(Offline):
         self.app.session = self.azure = Azure(self.temp.name, answers)
         self.app.catalog_page.snapshot = library(**extra); self.app.catalog_page.render()
         self.app.show_page("query"); self.root.update()
+        self.until(lambda: self.page.looked is self.app.session and not self.app.busy)
         ui.kit.set_text(self.page.text, query)
 
     def until(self, condition):
@@ -289,6 +304,20 @@ class PageTests(Offline):
         self.page.toggle_shown(); self.page.toggle_shown(); self.assertEqual(self.page.selected, set())
         self.assertEqual(str(self.page.run_button.cget("state")), "disabled")
 
+    def test_clients_lighthouse_reaches_that_the_library_lacks_are_listed_and_queried(self):
+        client = dict(name="Gamma Ltd", workspace="law-g", workspace_id=IDS["g"], subscription="Gamma Ltd", sentinel=True)
+        self.reached = [client, dict(client, name="a-primary", workspace_id=IDS["a"]), dict(client, workspace_id="x", sentinel=False)]
+        self.open(); self.assertEqual(self.page.count.get(), "4 of 7 ticked · 2 can't be queried")
+        self.assertEqual(self.page.status(self.page.targets["Gamma Ltd"])[0], "Not in library")
+        self.run_query(); self.assertEqual(sorted(self.azure.sent), list("abcg"))
+        self.assertIn(("Gamma Ltd", "g@example.com", "1"), self.rows())
+        self.assertEqual([row["target"] for row in fleet.delegated([client, dict(client, workspace="two", workspace_id="y")], [])],
+                         ["Gamma Ltd", "Gamma Ltd / two"])
+
+    def test_not_being_able_to_ask_lighthouse_is_said_and_stops_nothing(self):
+        with patch.object(query_page.rule_tuning, "find_clients", side_effect=Stop("no")): self.open()
+        self.assertIn("couldn't check Lighthouse", self.page.count.get()); self.assertEqual(len(self.page.selected), 3)
+
     def test_the_choice_outlives_a_reload_and_a_client_that_returns_is_ticked(self):
         self.open(); self.page.toggle("0"); library_page = self.app.catalog_page
         library_page.snapshot = None; self.page.update()  # Between two reads of the library.
@@ -323,7 +352,7 @@ class PageTests(Offline):
         self.assertFalse(self.page.banner.winfo_manager())
 
     def test_cancel_keeps_the_answers_already_in(self):
-        self.open({"b": wait_for_cancel, "c": wait_for_cancel}); self.page.run()
+        self.open({"b": never, "c": never}); self.page.run()
         self.until(lambda: self.statuses()["a"] == "1 row" and self.statuses()["b"] == "Running…")
         self.assertTrue(self.page.cancel_button.winfo_manager())
         self.page.cancel_button.invoke(); self.until(lambda: not self.app.busy)
@@ -333,7 +362,7 @@ class PageTests(Offline):
         self.assertEqual(str(self.page.run_button.cget("state")), "normal")
 
     def test_closing_the_window_cancels(self):
-        self.open({"b": wait_for_cancel}); self.page.run(); cancel = self.page.cancel
+        self.open({"b": never}); self.page.run(); cancel = self.page.cancel
         self.until(lambda: self.statuses()["b"] == "Running…")
         self.root.destroy(); self.assertTrue(cancel.is_set())
 

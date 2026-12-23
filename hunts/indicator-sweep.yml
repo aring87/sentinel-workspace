@@ -1,0 +1,153 @@
+name: IP, domain and file hash sweep
+description: >-
+  Looks for indicators from a threat report or another client's incident in sign-ins, Microsoft 365,
+  Azure, email, devices, DNS and firewall logs. Fill in any of the lists; the queries for a list left
+  empty are not run.
+lookback: 7d
+inputs:
+  ips:
+    label: IP addresses
+    type: ip_list
+  domains:
+    label: Domains
+    type: domain_list
+  hashes:
+    label: File hashes
+    type: hash_list
+    hint: SHA256, SHA1 or MD5
+queries:
+  - name: Sign-ins from the IP addresses
+    description: Entra ID sign-ins, interactive or not. Successful ones matter most.
+    techniques: [T1078]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where IPAddress in (ips)
+      | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"),
+          FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 10)
+          by UserPrincipalName, IPAddress
+      | sort by Successful desc, Failed desc
+
+  - name: Microsoft 365 activity from the IP addresses
+    description: Mailbox, SharePoint, OneDrive and Teams actions.
+    techniques: [T1078.004]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where ClientIP has_any (ips)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Operations = make_set(Operation, 20)
+          by UserId, ClientIP, OfficeWorkload
+      | sort by Events desc
+
+  - name: Azure changes from the IP addresses
+    description: Azure management operations.
+    techniques: [T1078.004]
+    tables: [AzureActivity]
+    query: |
+      AzureActivity
+      | where CallerIpAddress in (ips)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Operations = make_set(OperationNameValue, 20)
+          by Caller, CallerIpAddress
+      | sort by Events desc
+
+  - name: Device connections to the IP addresses
+    description: Network connections Defender for Endpoint recorded, with the program that made them.
+    techniques: [T1071]
+    tables: [DeviceNetworkEvents]
+    query: |
+      DeviceNetworkEvents
+      | where RemoteIP in (ips)
+      | summarize Connections = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Actions = make_set(ActionType, 10)
+          by DeviceName, RemoteIP, RemotePort, InitiatingProcessFileName, InitiatingProcessAccountName
+      | sort by Connections desc
+
+  - name: Firewall traffic with the IP addresses
+    description: Traffic to or from the addresses in firewall and proxy logs (CEF).
+    techniques: [T1071]
+    tables: [CommonSecurityLog]
+    query: |
+      CommonSecurityLog
+      | where SourceIP in (ips) or DestinationIP in (ips)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Actions = make_set(DeviceAction, 10)
+          by SourceIP, DestinationIP, DestinationPort, DeviceVendor, DeviceProduct
+      | sort by Events desc
+
+  - name: Device connections to the domains
+    description: Web and other connections Defender for Endpoint recorded, with the program that made them.
+    techniques: [T1071.001]
+    tables: [DeviceNetworkEvents]
+    query: |
+      DeviceNetworkEvents
+      | where RemoteUrl has_any (domains)
+      | summarize Connections = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by DeviceName, RemoteUrl, InitiatingProcessFileName, InitiatingProcessAccountName
+      | sort by Connections desc
+
+  - name: DNS lookups of the domains
+    description: Lookups recorded by Windows DNS servers.
+    techniques: [T1071.004]
+    tables: [DnsEvents]
+    query: |
+      DnsEvents
+      | where Name has_any (domains)
+      | summarize Lookups = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by ClientIP, Name, Computer
+      | sort by Lookups desc
+
+  - name: Firewall and proxy traffic to the domains
+    description: Requests to the domains in firewall and proxy logs (CEF).
+    techniques: [T1071.001]
+    tables: [CommonSecurityLog]
+    query: |
+      CommonSecurityLog
+      | where RequestURL has_any (domains) or DestinationHostName has_any (domains)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Actions = make_set(DeviceAction, 10)
+          by SourceIP, SourceUserName, DestinationHostName, RequestURL, DeviceVendor
+      | sort by Events desc
+
+  - name: Email links to the domains
+    description: Links to the domains in email that Defender for Office 365 processed.
+    techniques: [T1566.002]
+    tables: [EmailUrlInfo]
+    query: |
+      EmailUrlInfo
+      | where UrlDomain has_any (domains)
+      | project TimeGenerated, UrlDomain, Url, UrlLocation, NetworkMessageId
+      | sort by TimeGenerated desc
+
+  - name: Files with the hashes on devices
+    description: Files created, changed or renamed.
+    techniques: [T1105]
+    tables: [DeviceFileEvents]
+    query: |
+      DeviceFileEvents
+      | where SHA256 in~ (hashes) or SHA1 in~ (hashes) or MD5 in~ (hashes)
+      | project TimeGenerated, DeviceName, ActionType, FileName, FolderPath, SHA256, SHA1,
+          InitiatingProcessFileName, InitiatingProcessAccountName
+      | sort by TimeGenerated desc
+
+  - name: Programs with the hashes that ran
+    description: A result here means the file was run, not only saved.
+    techniques: [T1204.002]
+    tables: [DeviceProcessEvents]
+    query: |
+      DeviceProcessEvents
+      | where SHA256 in~ (hashes) or SHA1 in~ (hashes) or MD5 in~ (hashes)
+      | project TimeGenerated, DeviceName, AccountName, FileName, FolderPath, ProcessCommandLine, SHA256, SHA1,
+          InitiatingProcessFileName
+      | sort by TimeGenerated desc
+
+  - name: Email attachments with the hashes
+    description: Matches SHA256 only; email logs hold no other hash.
+    techniques: [T1566.001]
+    tables: [EmailAttachmentInfo]
+    query: |
+      EmailAttachmentInfo
+      | where SHA256 in~ (hashes)
+      | project TimeGenerated, SenderFromAddress, RecipientEmailAddress, FileName, FileType, SHA256, NetworkMessageId
+      | sort by TimeGenerated desc

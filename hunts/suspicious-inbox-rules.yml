@@ -1,0 +1,75 @@
+name: Suspicious inbox rules
+description: >-
+  Mailbox rules and forwarding that hide or send out email, a common step after an account is taken over.
+  Needs no input.
+lookback: 30d
+queries:
+  - name: Rules that forward or redirect email
+    description: Check whether the address is outside the company.
+    techniques: [T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule")
+      | where Parameters has_any ("ForwardTo", "RedirectTo", "ForwardAsAttachmentTo")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Rules that delete or hide email
+    description: Email deleted, marked as read, or moved to a folder few people open.
+    techniques: [T1564.008]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule")
+      | where Parameters has_any ("DeleteMessage", "SoftDeleteMessage", "MarkAsRead")
+          or (Parameters has "MoveToFolder" and Parameters has_any ("RSS", "Archive", "Conversation History", "Deleted Items", "Junk"))
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Rules that watch for money or security words
+    description: Rules acting on email about payments, passwords or warnings.
+    techniques: [T1564.008]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule")
+      | where Parameters has_any ("invoice", "payment", "wire", "bank", "payroll", "remittance", "password", "phish",
+          "phishing", "hacked", "suspicious", "fraud", "helpdesk")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Rules with a one or two character name
+    description: Attackers often name a rule with a dot or a single letter.
+    techniques: [T1564.008]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule")
+      | mv-apply Setting = parse_json(Parameters) on (
+          where tostring(Setting.Name) =~ "Name"
+          | project RuleName = tostring(Setting.Value))
+      | where strlen(trim(@"\s+", RuleName)) <= 2
+      | project TimeGenerated, UserId, RuleName, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Mailbox forwarding switched on
+    description: Forwarding set on the mailbox itself, which shows no inbox rule.
+    techniques: [T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where Operation =~ "Set-Mailbox"
+      | where Parameters has_any ("ForwardingSmtpAddress", "ForwardingAddress")
+      | project TimeGenerated, UserId, OfficeObjectId, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Inbox rules seen by Defender for Cloud Apps
+    description: Covers clients that send Defender's cloud app events but not Microsoft 365 activity.
+    techniques: [T1564.008]
+    tables: [CloudAppEvents]
+    query: |
+      CloudAppEvents
+      | where ActionType in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules")
+      | project TimeGenerated, AccountDisplayName, ActionType, IPAddress, CountryCode, RawEventData
+      | sort by TimeGenerated desc

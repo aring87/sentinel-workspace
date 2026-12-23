@@ -45,7 +45,7 @@ from sentinel_app.gov_onboarding_dialog import GovOnboardingDialog  # noqa: E402
 from sentinel_app.rule_review_dialog import ReviewDialog  # noqa: E402
 from sentinel_app.assignment_dialog import AssignmentDialog  # noqa: E402
 from sentinel_app.preview_dialog import PreviewDialog  # noqa: E402
-from sentinel_app.signin_process import QueryCancelled  # noqa: E402
+from sentinel_app import log_analytics  # noqa: E402
 from sentinel_app.duplicate_dialog import DuplicateDialog  # noqa: E402
 from sentinel_app import duplicate_workflow  # noqa: E402
 from sentinel_app.workflow_history_dialog import WorkflowHistoryDialog  # noqa: E402
@@ -272,17 +272,77 @@ class QuerySession(Session):
     def __init__(self, folder):
         self.folder, self.hold = Path(folder), None
 
+    def refresh_subscriptions(self): return [{"id": SUB, "tenantId": TENANT, "name": "Example"}]
+
     def az(self, *args, timeout=None, cancel=None):
-        if args[:2] == ("cloud", "show"): return {"name": "AzureCloud"}
-        index = int(args[args.index("--url") + 1].split("/workspaces/")[1][:8])
+        if args[0] == "rest": return {"data": []}  # Azure Resource Graph: no workspace the library doesn't have.
+        return {"name": "AzureCloud"} if args[:2] == ("cloud", "show") else {"accessToken": "sample"}
+
+    def send(self, url, token, payload, timeout):
+        """In place of log_analytics.post."""
+        index = int(url.split("/workspaces/")[1][:8])
         answer = QUERY_CLIENTS[index][3]
-        while self.hold is not None and index > 1 and not cancel.is_set() and not self.hold.wait(0.05): pass
-        if cancel.is_set(): raise QueryCancelled()
-        if isinstance(answer, str): raise backend.Stop(answer)
+        if self.hold is not None and index > 1: self.hold.wait(30)
+        if isinstance(answer, str): return 400, {}, answer
         people = [row[1:3] + [int(row[4])] for row in test_rows()]
         rows = [people[row % len(people)][:2] + [90 - row % 70] for row in range(answer)]
-        return {"tables": [{"name": "PrimaryResult", "columns": [{"name": name} for name in
-                            ("UserPrincipalName", "IPAddress", "Attempts")], "rows": rows}]}
+        return 200, {}, sample_answer(("UserPrincipalName", "IPAddress", "Attempts"), rows)
+
+
+def sample_answer(columns, rows):
+    return json.dumps({"tables": [{"name": "PrimaryResult", "columns": [{"name": name} for name in columns], "rows": rows}]})
+
+
+def answer_with(send):
+    """Every Log Analytics query is answered by ``send`` for as long as this patch is on."""
+    return patch.object(log_analytics.LogAnalytics.__init__, "__defaults__", (None, None, send))
+
+
+class HuntSession(QuerySession):
+    """117 clients. One alert fired at nine of them, some send no alerts at all, and one refuses the sign-in."""
+
+    ALERT = "Suspicious inbox manipulation rule"
+
+    def send(self, url, token, payload, timeout):
+        index, query = int(url.split("/workspaces/")[1][:8]), payload["query"]
+        if self.hold is not None and index > 40: self.hold.wait(30)
+        if index == 23: return 400, {}, QUERY_CLIENTS[4][3]
+        if query.startswith("Usage"):
+            return 200, {}, sample_answer(("DataType", "MB"), [["SigninLogs", 9]] + ([["SecurityAlert", 1], ["SecurityIncident", 1]] if index % 19 else []))
+        if index % 13 != 6: return 200, {}, sample_answer(("TimeGenerated",), [])
+        count, day = 1 + index % 4, "2026-12-22T0%d:14:00Z"
+        if "mv-expand" in query:
+            return 200, {}, sample_answer(("Kind", "Value", "Alerts"), [["ip", "203.0.113.77", count], ["account", f"finance@client{index}.example", count]])
+        if "SecurityIncident" in query: return 200, {}, sample_answer(("Title", "Severity", "Status"), [[self.ALERT, "Medium", "New"]] * count)
+        return 200, {}, sample_answer(("TimeGenerated", "AlertName", "AlertSeverity", "ProductName", "CompromisedEntity"), [
+            [day % row, self.ALERT, "Medium", "Microsoft Defender for Cloud Apps", f"finance@client{index}.example"] for row in range(count)])
+
+
+def hunt_library():
+    files = {f"clients/client-{index:03d}/workspace.yml": json.dumps(dict(
+        version=1, target=f"client-{index:03d}", client=f"client-{index:03d}", enabled=True, rules=[], azure=dict(
+            workspace_name=f"law-client-{index:03d}", workspace_id=f"{index:08d}-7777-4777-8777-777777777777", subscription_id=SUB))).encode()
+        for index in range(1, 118)}
+    return catalog(files, "contoso-soc/detection-as-code / main", "9f3c2a1", identity="analyst")
+
+
+def capture_hunt(app, shot, folder):
+    """A hunt for one alert at 117 clients: ready, running, the grid, and one query's rows from every client with hits."""
+    root, page, view = app.root, app.query_page, app.query_page.hunt
+    before = app.session, app.catalog_page.snapshot, app.subscriptions_listed
+    session = app.session = HuntSession(folder); app.subscriptions_listed = False
+    app.catalog_page.snapshot = hunt_library(); app.show_page("query"); page.update(); page.mode.set("hunt")
+    def finish():
+        for _ in range(1200):
+            settle(root, 50)
+            if not app.busy: return
+        raise RuntimeError("The sample hunt didn't finish.")
+    with answer_with(session.send), patch.object(log_analytics.Pace, "delay", return_value=0):
+        view.fields["alert"][0].set(session.ALERT); settle(root); shot(root, "56-hunt-ready")
+        session.hold = threading.Event(); page.run(); settle(root, 1500); shot(root, "57-hunt-running"); session.hold.set(); finish()
+    app.status.set("Ready."); app.activity_badge.set("Ready", "success"); shot(root, "58-hunt-results")
+    view.open_square(None, 0); settle(root); shot(root, "59-hunt-rows"); view.show_grid()
+    page.mode.set("query"); app.session, app.catalog_page.snapshot, app.subscriptions_listed = before; page.update()
 
 
 def capture_query(app, shot, folder, wide=False):
@@ -294,12 +354,13 @@ def capture_query(app, shot, folder, wide=False):
             if not app.busy: return
         raise RuntimeError("The sample query didn't finish.")
     session = app.session = QuerySession(folder); app.subscriptions_listed = True
+    answers = answer_with(session.send); answers.start()
     app.catalog_page.snapshot = query_library(); app.show_page("query"); page.update()
     kit.set_text(page.text, CLIENT_QUERY); page.check_kql(); settle(root)
     if not wide:
         shot(root, "50-query-ready")
         session.hold = threading.Event(); page.run(); settle(root, 900); shot(root, "51-query-running")
-        page.stop(); finish(); shot(root, "52-query-cancelled"); session.hold = None
+        page.stop(); finish(); shot(root, "52-query-cancelled"); session.hold.set(); session.hold = None
     page.run(); finish(); app.status.set("Ready."); app.activity_badge.set("Ready", "success")
     shot(root, "54-query-results-wide" if wide else "53-query-results")
     if not wide:
@@ -309,6 +370,7 @@ def capture_query(app, shot, folder, wide=False):
             window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_viewable())
             shot(window, "55-query-client-details"); window.destroy()
         root.after(300, explain); page.show_details()  # Waits until explain() closes it.
+    answers.stop()
     app.session, app.catalog_page.snapshot, app.subscriptions_listed = before; page.update()
 
 
@@ -573,6 +635,7 @@ def main():
 
     # ---- Query clients: every Azure answer is a sample
     capture_query(app, shot, data)
+    capture_hunt(app, shot, data)
 
     # ---- Rule tuning: sample counts for three clients (no Azure call), compared with an earlier run
     tuning_shots(app, session, root, shot)
