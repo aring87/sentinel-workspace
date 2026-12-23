@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Run by build.py, which passes Generators: the source's Kusto.Language.Generators folder. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <StartupObject>Generate</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Generators)\*.cs" />
+  </ItemGroup>
+</Project>

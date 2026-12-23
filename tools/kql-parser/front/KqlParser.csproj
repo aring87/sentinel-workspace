@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Built by build.py, which passes KustoLibrary: Kusto.Language.dll, built from Microsoft's source (Apache 2.0). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>KqlParser</AssemblyName>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Kusto.Language"><HintPath>$(KustoLibrary)</HintPath></Reference>
+  </ItemGroup>
+</Project>
