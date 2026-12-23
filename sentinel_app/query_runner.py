@@ -12,6 +12,7 @@ from pathlib import Path
 from .audit_evidence import LOGS
 from .auth_recovery import AuthenticationRequired
 from .desktop_backend import Stop, guid, require
+from .signin_process import QueryCancelled
 from . import rule_schema
 
 ROW_LIMIT = 50          # Rows shown. One more is asked for, to tell whether there are more.
@@ -124,9 +125,10 @@ def cell(value):
     return text if len(text) <= CELL_CHARS else text[:CELL_CHARS - 1] + "…"
 
 
-def read_result(response, limit=ROW_LIMIT):
-    """(columns, rows, more, partial) from a query API response: up to ``limit`` rows as cell text,
-    whether there were more, and Log Analytics' note when it returned only part of the result."""
+def read_result(response, limit=ROW_LIMIT, value=cell):
+    """(columns, rows, more, partial) from a query API response: up to ``limit`` rows as cell text (or as
+    ``value`` makes of each), whether there were more, and Log Analytics' note when it returned only part
+    of the result."""
     require(isinstance(response, dict), "Log Analytics returned an unexpected answer.")
     tables = response.get("tables")
     primary = next((t for t in tables or () if isinstance(t, dict) and t.get("name") == "PrimaryResult"), None)
@@ -138,7 +140,30 @@ def read_result(response, limit=ROW_LIMIT):
     require(isinstance(rows, list) and all(isinstance(r, list) and len(r) == len(columns) for r in rows),
             "Log Analytics returned rows that don't match their columns.")
     partial = innermost(response["error"]) if isinstance(response.get("error"), dict) else None
-    return columns, [[cell(v) for v in row] for row in rows[:limit]], len(rows) > limit, partial
+    return columns, [[value(v) for v in row] for row in rows[:limit]], len(rows) > limit, partial
+
+
+def send_query(session, workspace_id, text, seconds, timeout=TIMEOUT, cancel=None):
+    """POST the KQL ``text`` over the last ``seconds`` to one workspace's query endpoint and return the raw
+    answer. The query API only reads. Raises QueryFailed when Log Analytics doesn't run it,
+    AuthenticationRequired when Microsoft wants a fresh sign-in, and QueryCancelled once ``cancel`` is set."""
+    url = LOGS + "/v1/workspaces/" + guid(workspace_id, "workspace ID") + "/query"
+    # The query goes in a request body file: KQL's quotes and pipes never pass through a command line.
+    body = Path(session.folder) / ("test-query-" + uuid.uuid4().hex + ".json")
+    body.write_text(json.dumps({"query": text, "timespan": iso_duration(seconds)}), encoding="ascii")
+    extra = {} if cancel is None else {"cancel": cancel}
+    try:
+        return session.az("rest", "--method", "post", "--url", url, "--body", "@" + str(body),
+                          "--resource", LOGS, timeout=timeout, **extra)
+    except (AuthenticationRequired, QueryCancelled):
+        raise
+    except Stop as error:
+        if str(error).startswith("The operation timed out"):  # Session.execute's own timeout.
+            raise QueryFailed(TIMED_OUT, f"No answer from Log Analytics after {timeout} seconds.", str(error)) from None
+        raise failure(error) from None
+    finally:
+        try: body.unlink()
+        except OSError: pass
 
 
 def run_test_query(session, workspace, query, seconds, limit=ROW_LIMIT, timeout=TIMEOUT):
@@ -151,24 +176,9 @@ def run_test_query(session, workspace, query, seconds, limit=ROW_LIMIT, timeout=
     text = capped_query(query, limit)
     session.verify(workspace)
     require((session.az("cloud", "show") or {}).get("name") == "AzureCloud", GOVERNMENT)
-    url = LOGS + "/v1/workspaces/" + guid(workspace["workspace_id"], "workspace ID") + "/query"
-    # The query goes in a request body file: KQL's quotes and pipes never pass through a command line.
-    body = Path(session.folder) / ("test-query-" + uuid.uuid4().hex + ".json")
-    body.write_text(json.dumps({"query": text, "timespan": iso_duration(seconds)}), encoding="ascii")
     started = time.monotonic()
-    try:
-        response = session.az("rest", "--method", "post", "--url", url, "--body", "@" + str(body),
-                              "--resource", LOGS, timeout=timeout)
-    except AuthenticationRequired:
-        raise
-    except Stop as error:
-        if str(error).startswith("The operation timed out"):  # Session.execute's own timeout.
-            raise QueryFailed(TIMED_OUT, f"No answer from Log Analytics after {timeout} seconds.", str(error)) from None
-        raise failure(error) from None
-    finally:
-        elapsed = time.monotonic() - started
-        try: body.unlink()
-        except OSError: pass
+    response = send_query(session, workspace["workspace_id"], text, seconds, timeout)
+    elapsed = time.monotonic() - started
     columns, rows, more, partial = read_result(response, limit)
     return dict(columns=columns, rows=rows, more=more, partial=partial, elapsed=elapsed, seconds=seconds,
                 workspace_name=workspace.get("workspace_name", ""))
