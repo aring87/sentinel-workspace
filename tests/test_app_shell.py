@@ -547,6 +547,23 @@ class ShellTests(unittest.TestCase):
         self.assertTrue(guide.winfo_exists())  # Enter in the document does nothing.
         guide.destroy()
 
+    def test_every_page_stays_in_the_sidebar_at_the_smallest_window_when_signed_in(self):
+        app = self.app; app.root.deiconify(); scale = ui.px(100) / 100
+        def bottom_and_panel():
+            app.root.update(); app.root.update()
+            last = app.nav[-1]["row"]
+            return last.winfo_rooty() + last.winfo_height(), app.session_top.master.winfo_rooty()
+        app.root.geometry(f"{int(1360 * scale)}x{int(900 * scale)}"); app.root.update()
+        self.assertTrue(all(item["description"].winfo_ismapped() for item in app.nav))
+        app.root.geometry(f"{int(1120 * scale)}x{int(740 * scale)}")
+        app.session = SimpleNamespace(signed_in=True, cloud="AzureCloud", account={"user": {"name": "analyst@example.com"}})
+        app.session_client = app.client_name(); app.render_session()
+        bottom, panel = bottom_and_panel()
+        self.assertLessEqual(bottom, panel)
+        self.assertGreater(app.nav[-1]["title"].winfo_height(), 1); self.assertFalse(app.nav[0]["description"].winfo_ismapped())
+        app.root.geometry(f"{int(1360 * scale)}x{int(900 * scale)}"); app.root.update(); app.root.update()
+        self.assertTrue(all(item["description"].winfo_ismapped() for item in app.nav))
+
     def test_tab_order_follows_the_screen(self):
         app = self.app; app.root.deiconify(); app.show_page("builder"); app.root.update()
         rows = [item["row"] for item in app.nav]

@@ -633,10 +633,23 @@ class App:
                 part.bind("<Leave>", lambda event, i=index: self.paint_nav(i))
             row.bind("<Return>", lambda event, n=name: self.show_page(n))
             row.bind("<space>", lambda event, n=name: self.show_page(n))
-            kit.tooltip(row, f"{title}  (Ctrl+{index + 1})")
+            kit.tooltip(row, f"{title}  (Ctrl+{index + 1})\n{description}")
             self.nav.append(dict(row=row, title=label, description=detail, marker=marker, parts=parts, icon=glyph))
         # The account panel and links were packed first to keep the bottom of the sidebar; Tab reaches them last.
         session.lift(); footer.lift()
+        def fit(event=None):
+            """Drop the pages' descriptions (their tooltips keep them) when a short window, the signed-in account
+            or a logo leaves too little room, so the last page is never covered."""
+            if side.winfo_height() <= 1: return
+            room = (side.winfo_height() - self.nav[0]["row"].winfo_y() - session.winfo_reqheight() - footer.winfo_reqheight()
+                    - px(14) - px(18))
+            full = sum(item["title"].winfo_reqheight() + item["description"].winfo_reqheight() + 2 * px(9) + 2 + 2 * px(2)
+                       for item in self.nav)
+            for item in self.nav:
+                shown = bool(item["description"].winfo_manager())
+                if full <= room and not shown: item["description"].pack(anchor="w")
+                elif full > room and shown: item["description"].pack_forget()
+        for widget in (side, session, footer): widget.bind("<Configure>", fit, add="+")
 
     def open_help(self):
         """The desktop guide, in a window of its own (F1). It works in the packaged exe, where a .md file
