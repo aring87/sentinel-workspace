@@ -7,17 +7,20 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import test_hunts
-from sentinel_app import alerts, hunts, kql_parser, log_analytics
+import test_live_rules
+import test_rule_drift
+from sentinel_app import alerts, alerts_page, hunts, kql_parser, log_analytics
 from sentinel_app import client_query as fleet
 from sentinel_app import desktop_app as ui
 from sentinel_app.desktop_backend import Stop
 from sentinel_app.paths import HUNTS
-from test_client_query import Offline, library, table
+from test_client_query import Offline, client_file, library, table
 from test_kql_parser import quiet
 from test_query_runner import DENIED
 from roomy_screen import roomy_window
 
-COLUMNS = ["Title", "Alerts", "FirstSeen", "LastSeen", "Severity", "Products", "Accounts", "Addresses", "Domains", "Hashes"]
+COLUMNS = ["Title", "Alerts", "FirstSeen", "LastSeen", "Severity", "Products", "Accounts", "Addresses", "Domains", "Hashes", "Rules"]
+RULE, OTHER = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
 ROLE, INBOX = "User added to privileged role", "Suspicious inbox rule"
 
 
@@ -25,12 +28,12 @@ def setUpModule():
     unittest.addModuleCleanup(quiet)
 
 
-def row(title, count=1, severity=2, accounts=(), addresses=(), domains=(), hashes=(), hours=1):
+def row(title, count=1, severity=2, accounts=(), addresses=(), domains=(), hashes=(), hours=1, rules=()):
     """One title at one client, as Log Analytics sends it: dynamic columns are JSON text, or null when nothing was joined."""
     last = datetime.now(timezone.utc) - timedelta(hours=hours)
     stamp = lambda time: time.strftime("%Y-%m-%dT%H:%M:%S.1234567Z")
     return [title, count, stamp(last - timedelta(hours=1)), stamp(last), severity, '["Microsoft Entra ID Protection"]'] + [
-        json.dumps(values) if values else None for values in (list(accounts), list(addresses), list(domains), list(hashes))]
+        json.dumps(values) if values else None for values in (list(accounts), list(addresses), list(domains), list(hashes), list(rules))]
 
 
 class Alerting(test_hunts.Estate):
@@ -195,8 +198,45 @@ class PageTests(test_hunts.PageTests):
 
     def test_right_click_runs_any_hunt_and_a_longer_range_is_kept(self):
         self.open(dict(b=[row(INBOX)])); self.view.range.set("Last 30 days"); self.view.load(); self.settle(); self.pick(INBOX)
-        entry = next(entry for entry in self.view.menu(None) if "Privileged" in entry[0]); entry[1](); self.settle()
+        entry = next(entry for entry in self.view.menu(None) if entry and "Privileged" in entry[0]); entry[1](); self.settle()
         self.assertEqual((self.page.hunt.hunt["name"], self.page.hunt.range.get()), ("Privileged role and sign-in method changes", "Last 30 days"))
+
+    def edit(self, titles, rules=None, live=None, ticked=None):
+        """Pick ROLE and choose Edit rule: the menu entry, and what reached the Rule builder."""
+        self.open(titles); files = {f"rules/sentinel/{index}.yml": test_rule_drift.rule_file(rule_id, name, "High") for index, (rule_id, name) in enumerate(rules or [])}
+        clients = library(**{name: client_file(name, resource_group="rg") for name in "abc"})
+        self.app.catalog_page.snapshot = clients if not files else dict(clients, rules=test_rule_drift.catalog(files, "synthetic", "one")["rules"])
+        self.page.update(); self.pick(ROLE)
+        if ticked: self.page.selected = ticked
+        entry = self.view.menu(None)[0]
+        with patch.object(alerts_page, "read_client_rule", side_effect=live or AssertionError("read a client")) as self.read, \
+                patch.object(self.app.rule_builder, "edit_rule", return_value=True) as opened, patch.object(alerts_page.kit, "alert") as self.told:
+            if entry[2]: entry[1](); self.settle()
+        return entry, opened
+
+    def test_edit_rule_opens_the_librarys_file_by_the_rules_id(self):
+        entry, opened = self.edit(dict(a=[row(ROLE, rules=[RULE.upper()])], b=[row(ROLE, rules=[RULE])], c=[row(ROLE, rules=[OTHER])]), [(RULE, "Another title")])
+        self.assertEqual((entry[0], entry[2]), ("Edit rule", True))
+        self.assertEqual(opened.call_args.args[0]["id"], RULE); self.assertIn("1 client with this alert has a rule of their own", opened.call_args.kwargs["note"])
+        self.assertEqual(self.app.current_page(), "builder"); self.read.assert_not_called()
+
+    def test_edit_rule_reads_the_clients_own_rule_when_the_library_lacks_it(self):
+        live = lambda session, workspace, rule_id, version: dict(test_live_rules.live(test_live_rules.library_rule(id=rule_id)), name=rule_id)
+        _, opened = self.edit(dict(a=[row(ROLE, rules=[RULE])], b=[row(ROLE, 5, rules=[RULE])], c=[row(ROLE, rules=[OTHER])]), live=live)
+        self.assertEqual((self.read.call_args.args[1]["workspace_name"], self.read.call_args.args[2]), ("law-b", RULE))  # Most alerts.
+        self.assertEqual(opened.call_args.args[0]["id"], RULE); self.assertIsNone(opened.call_args.kwargs["source"])
+        note = opened.call_args.kwargs["note"]; self.assertIn("Read from b-primary", note); self.assertIn("1 other client with this alert has another copy", note)
+
+    def test_edit_rule_takes_the_copy_of_the_client_ticked(self):
+        live = lambda session, workspace, rule_id, version: dict(test_live_rules.live(test_live_rules.library_rule(id=rule_id)), name=rule_id)
+        self.edit(dict(a=[row(ROLE, rules=[RULE])], b=[row(ROLE, rules=[RULE])], c=[row(ROLE, rules=[OTHER])]), live=live, ticked={"c-primary"})
+        self.assertEqual(self.read.call_args.args[2], OTHER)
+
+    def test_edit_rule_is_off_for_alerts_no_sentinel_rule_raised_and_says_why_one_cannot_be_edited(self):
+        entry, opened = self.edit(dict(a=[row(ROLE)]))
+        self.assertEqual((entry[0], entry[2]), ("Edit rule (not raised by a Sentinel rule)", False)); opened.assert_not_called()
+        _, opened = self.edit(dict(a=[row(ROLE, rules=[RULE])]), live=lambda *args: dict(kind="Fusion", name=RULE, properties={}))
+        opened.assert_not_called(); self.assertIn("Fusion rules have no query", self.told.call_args.args[2])
 
     def test_filters_search_and_sorting(self):
         self.open(dict(a=[row(ROLE, 1, 3), row(INBOX, 7, 1, accounts=["zed@a.com"])], b=[row(ROLE, 1, 3)]))

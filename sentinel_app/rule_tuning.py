@@ -86,6 +86,7 @@ def find_clients(session, subscriptions, snapshot=None):
     library target when it has one, else by its subscription."""
     require((session.az("cloud", "show") or {}).get("name") == "AzureCloud", GOVERNMENT)
     titles = {row["id"].lower(): row.get("name") or row["id"] for row in subscriptions}
+    tenants = {row["id"].lower(): row.get("tenantId") or "" for row in subscriptions}
     require(titles, "Your sign-in can't see any Azure subscriptions.")
     found = graph(session, WORKSPACES, list(titles))
     sentinel = {str(row.get("workspace", "")).lower() for row in graph(session, SENTINEL, list(titles))}
@@ -96,6 +97,8 @@ def find_clients(session, subscriptions, snapshot=None):
         title = titles.get(str(row.get("subscriptionId", "")).lower(), "")
         clients[workspace_id] = dict(name=names.get(workspace_id) or title or row["name"], workspace=row["name"],
                                      workspace_id=workspace_id, subscription=title,
+                                     subscription_id=str(row.get("subscriptionId") or ""), resource_group=str(row.get("resourceGroup") or ""),
+                                     tenant_id=tenants.get(str(row.get("subscriptionId", "")).lower(), ""),
                                      sentinel=workspace_id in names or str(row.get("id", "")).lower() in sentinel)
     return sorted(clients.values(), key=lambda c: (not c["sentinel"], c["name"].casefold(), c["workspace"].casefold()))
 

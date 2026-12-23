@@ -9,10 +9,13 @@ from . import alerts
 from . import client_query as fleet
 from . import hunts
 from . import ui_kit as kit
+from . import live_rules, rule_schema
 from .client_query import RANGES
 from .desktop_theme import COLORS, px
+from .fleet_drift import workspace_of
 from .hunt_page import HuntView
 from .rule_builder_page import last_period, plural
+from .workspace_tools import read_client_rule
 
 COLUMNS = (("title", "Alert", 118, True), ("severity", "Severity", 68, False), ("clients", "Clients", 58, False),
            ("alerts", "Alerts", 54, False), ("last", "Last seen", 90, False))
@@ -259,10 +262,58 @@ class AlertsView:
         HuntView.put(self.fills, text)
 
     def menu(self, item):
-        """Right-click: straight to a hunt."""
+        """Right-click: the rule behind the alert, or straight to a hunt."""
         ready = not self.app.busy and self.chosen is not None
-        return [("Run hunt: " + hunt["title"], lambda title=hunt["title"]: (self.hunt_name.set(title), self.pick_hunt(), self.page.run()), ready)
+        ours = bool(self.chosen and self.chosen["rules"])
+        return [("Edit rule" if ours or not self.chosen else "Edit rule (not raised by a Sentinel rule)", self.edit_rule, ready and ours), None] + [
+                ("Run hunt: " + hunt["title"], lambda title=hunt["title"]: (self.hunt_name.set(title), self.pick_hunt(), self.page.run()), ready)
                 for hunt in self.hunts]
+
+    def edit_rule(self):
+        """Open the rule that raised the alert in the Rule builder: the library's file when it has the rule, else the
+        client's own copy as a new library rule, as Drift's Add to library does. Nothing changes at any client."""
+        app, alert = self.app, self.chosen
+        if app.busy or not alert or not alert["rules"] or app.session is None: return
+        copies, library = alerts.copies(alert, self.page.selected), app.catalog_page
+        rules = {str(rule.get("id", "")).lower(): rule for rule in (library.snapshot or {}).get("rules", [])}
+        known = next((rule_id for rule_id, _ in copies if rule_id in rules), None)
+        others = len({target for rule_id, targets in copies if rule_id not in rules for target in targets})
+        if known:
+            library.edit(rules[known], "The library's rule behind this alert. Submitting updates it for every client it is assigned to." + (
+                f" {plural(others, 'client')} with this alert {'has' if others == 1 else 'have'} a rule of their own, which this doesn't change." if others else ""))
+            return
+        rule_id, targets = copies[0]
+        retired = ((library.snapshot or {}).get("retired") or {}).get(rule_id)
+        if retired:
+            kit.alert(app.root, "Edit rule", f"“{retired['name'] or alert['title']}” was retired from the rule library, so it can't be edited there. "
+                      f"{plural(len(targets), 'client')} still {'runs' if len(targets) == 1 else 'run'} a copy: remove it with Delete retired rules in Drift.",
+                      tone="info"); return
+        target, session = targets[0], app.session
+        workspace = workspace_of(self.page.targets.get(target, {}))
+        if workspace is None:
+            kit.alert(app.root, "Edit rule", f"The rule isn't in the rule library, and {target}'s file doesn't say where its workspace is, "
+                      "so the rule can't be read there. Edit it in that client's Sentinel.", tone="info"); return
+
+        def task():
+            record = read_client_rule(session, workspace, rule_id, rule_schema.API_VERSION)
+            try: return live_rules.convert(record)
+            except live_rules.NotConvertible as error: return dict(refused=str(error))
+
+        def done(result):
+            if app.session is not session: return
+            if result.get("refused"):
+                kit.alert(app.root, "Edit rule", f"“{alert['title']}” can't be edited from here. " + result["refused"], tone="warning"); return
+            name = result["rule"]["name"]
+            twin = next((rule for rule in rules.values() if str(rule.get("name", "")).strip().casefold() == name.strip().casefold()), None)
+            others = len(alert["clients"]) - len(targets)
+            note = " ".join(filter(None, (
+                f"Read from {target}: this rule isn't in the library, so submitting adds it as a new one." if library.snapshot else
+                f"Read from {target}. The rule library isn't loaded, so check that it doesn't have this rule before you submit.",
+                f"The library has another rule with this name ({twin['path']}): edit that one instead if they are meant to be the same." if twin else "",
+                f"{plural(others, 'other client')} with this alert {'has' if others == 1 else 'have'} another copy. To open one of those, tick only that client first."
+                if others > 0 else "", *result["notes"], "Before you submit: " + " ".join(result["fixes"]) if result["fixes"] else "")))
+            if app.rule_builder.edit_rule(result["rule"], source=None, note=note): app.show_page("builder")
+        app.work(f"Reading the rule from {target}…", task, done, page="query", failed="Couldn't read the rule from Sentinel")
 
     def run_hunt(self):
         """The hunt chosen, on the ticked clients, with what the alert names. It shows on the Hunt side."""
