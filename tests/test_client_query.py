@@ -312,7 +312,27 @@ class PageTests(Offline):
         self.run_query(); self.assertEqual(sorted(self.azure.sent), list("abcg"))
         self.assertIn(("Gamma Ltd", "g@example.com", "1"), self.rows())
         self.assertEqual([row["target"] for row in fleet.delegated([client, dict(client, workspace="two", workspace_id="y")], [])],
-                         ["Gamma Ltd", "Gamma Ltd / two"])
+                         ["law-g / Gamma Ltd", "two / Gamma Ltd"])
+
+    def test_workspaces_that_share_a_name_each_get_their_own_row_tick_and_answer(self):
+        same = dict(name="Azure subscription 1", subscription="Azure subscription 1", workspace="law-sentinel", sentinel=True)
+        self.reached = [dict(same, workspace_id=IDS["a"]), dict(same, workspace_id=IDS["b"]), dict(same, workspace="other", workspace_id=IDS["g"])]
+        with patch.object(sys.modules[__name__], "library", lambda: catalog({"clients/c/c.yml": client_file("c")}, "synthetic", "one")): self.open()
+        self.assertEqual(self.page.count.get(), "4 of 4 ticked"); self.assertEqual(self.page.run_button.cget("text"), "Run on 4 clients")
+        self.run_query(); self.assertEqual(sorted(self.azure.sent), list("abcg"))
+        self.assertEqual(sorted(row[1] for row in self.rows()), [name + "@example.com" for name in "abcg"])
+        self.assertEqual(len({row[0] for row in self.rows()}), 4)
+        name = next(target for target, row in self.page.targets.items() if row["workspace_id"] == IDS["b"])
+        self.assertTrue(name.startswith("law-sentinel " + IDS["b"][:8]), name); self.assertIn(IDS["b"], self.page.targets[name]["why"])
+
+    def test_no_two_clients_ever_share_a_name(self):
+        found = [dict(name=("Azure subscription 1", "azure Subscription 1", "Pay-As-You-Go")[number % 3], subscription="s", sentinel=True,
+                      workspace=("law-sentinel", "LAW-Sentinel", "b-primary", f"law-{number}")[number % 4],
+                      workspace_id=f"{number // 2:08x}-0000-0000-0000-{number:012x}") for number in range(131)]
+        rows = fleet.roster(library()); extra = fleet.delegated(found + [dict(found[0], name="B-primary", workspace_id="z" * 36)], rows)
+        names = [row["target"].casefold() for row in rows + extra]
+        self.assertEqual((len(extra), len(set(names))), (132, len(names)))
+        with self.assertRaisesRegex(Stop, "same name"): fleet.split([rows[0], dict(rows[1], target=rows[0]["target"])])
 
     def test_not_being_able_to_ask_lighthouse_is_said_and_stops_nothing(self):
         with patch.object(query_page.rule_tuning, "find_clients", side_effect=Stop("no")): self.open()

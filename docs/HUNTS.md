@@ -61,7 +61,8 @@ addresses, `domain` with its domains and links, and `hash` with its file hashes.
 gets the alert's title. Use the `_list` types: an input for one value is filled only if the alert names just one.
 
 **Tables:** list every table the query reads. When a query finds nothing, the app checks whether the
-client sent data to those tables. If it didn't, the square says **No data** instead of 0, because the
+client sent data to those tables in the time range, or in the last 30 days for `SecurityAlert` and
+`SecurityIncident`, which get a row only when something is raised. If it didn't, the square says **No data** instead of 0, because the
 client may be affected without the logs to show it.
 
 **Tables some clients lack:** `union isfuzzy=true TableA, TableB` skips a missing table when at least one exists.

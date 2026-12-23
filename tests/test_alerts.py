@@ -70,6 +70,18 @@ class GroupTests(Offline):
                          dict(a=hunts.HITS, b=hunts.NO_DATA, c=fleet.FAILED, d=fleet.SKIPPED))
         self.assertEqual(self.read({}, "a")["a-primary"]["kind"], hunts.CLEAN)
 
+    def test_131_workspaces_under_one_subscription_name_all_keep_their_alerts(self):
+        names = [f"client-{number:03d}" for number in range(131)]
+        ids = {name: f"{number:08x}-0000-0000-0000-000000000000" for number, name in enumerate(names, 1)}  # All zeros is no ID.
+        rows = fleet.delegated([dict(name="Azure subscription 1", subscription="Azure subscription 1", workspace="law-sentinel", sentinel=True,
+                                     workspace_id=ids[name]) for name in names], [])
+        azure = Alerting(self.temp.name, ids=ids); azure.titles = {name: [row("Alert at " + name)] for name in names}
+        with patch.object(log_analytics.Pace, "delay", return_value=0), \
+                patch.object(log_analytics.LogAnalytics.__init__, "__defaults__", (None, None, azure.send)):
+            found = alerts.read(azure, rows, 86400)
+        self.assertEqual((len(found), len(azure.asked("alerts"))), (131, 131))
+        self.assertEqual({alert["title"] for alert in alerts.group(found)}, {"Alert at " + name for name in names})
+
     def test_only_what_a_hunt_can_take_is_kept_and_the_rest_is_said(self):
         alert, = alerts.group(self.read(dict(a=[row(ROLE, accounts=["Ann@Example.com", "svc-backup"], addresses=["203.0.113.7", "x"],
                                                     domains=["https://evil.example.com/a?b", "10.0.0.1"], hashes=["A" * 64])],
