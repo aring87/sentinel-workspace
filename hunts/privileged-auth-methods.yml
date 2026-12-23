@@ -1,0 +1,182 @@
+name: Authentication methods changed for privileged account
+description: >-
+  Did the admin change their own sign-in methods, or did someone add a way in? Shows whose methods changed and by whom,
+  how the accounts sign in, and what was done with the access. The alert names who made the change, not always whose
+  account it was: if Target in the first query isn't in Accounts, add it and run the hunt again.
+lookback: 14d
+alerts: [authentication method, methods changed, changed for privileged, privileged account, security info changed]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    hint: Whose methods changed and who changed them
+  addresses:
+    label: IP addresses
+    type: ip_list
+    hint: Where the change was made from
+queries:
+  - name: Sign-in methods changed
+    description: >-
+      Start here. "Looked or started" changed nothing, though a look raises the alert too. Added counts most, above all when
+      ByOther is true and that person isn't the help desk. A method added and another removed within minutes is a takeover pattern.
+    techniques: [T1098.005, T1556.006]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("security info", "Passkey", "Windows Hello for Business credential", "passwordless phone sign-in credential",
+          "platform credential", "application password for user")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = iff(isempty(tostring(InitiatedBy.user.ipAddress)), tostring(InitiatedBy.app.ipAddress),
+          tostring(InitiatedBy.user.ipAddress)), Targets = tostring(TargetResources)
+      | where (array_length(accounts) == 0 and array_length(addresses) == 0) or Actor in~ (accounts) or Targets has_any (accounts) or ActorIP in (addresses)
+      | mv-apply Item = TargetResources on (summarize Target = take_anyif(tostring(Item.userPrincipalName), isnotempty(tostring(Item.userPrincipalName))))
+      | extend Change = case(
+          OperationName has_any ("reviewed", "started", "canceled", "Get passkey"), "Looked or started",
+          OperationName has_any ("deleted", "Delete"), "Removed",
+          OperationName has_any ("registered", "Add", "Create"), "Added",
+          "Changed")
+      | extend ByOther = isnotempty(Target) and Actor !~ Target
+      | project TimeGenerated, Change, Target, Actor, ByOther, ActorIP, Method = ResultReason, Result, OperationName
+      | sort by TimeGenerated desc
+
+  - name: Roles the accounts hold
+    description: >-
+      How much the account is worth to an attacker. Roles they are only eligible for in PIM aren't listed. The alert's own
+      rule reads this table, so a client that raised it has it.
+    techniques: [T1078.004]
+    tables: [IdentityInfo]
+    query: |
+      IdentityInfo
+      | where AccountUPN in~ (accounts)
+      | summarize arg_max(TimeGenerated, AccountDisplayName, JobTitle, Department, AssignedRoles, GroupMembership, IsAccountEnabled, AccountCreationTime, UserType)
+          by AccountUPN
+      | project AccountUPN, AssignedRoles, AccountDisplayName, JobTitle, Department, IsAccountEnabled, AccountCreationTime, UserType, GroupMembership
+
+  - name: MFA reports, resets and password changes
+    description: >-
+      A password reset or MFA turned off just before the change means someone else may have made it. "Suspicious activity
+      reported" is the person refusing an MFA prompt they didn't ask for: treat it as an incident.
+    techniques: [T1098, T1556.006, T1621]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Targets = tostring(TargetResources)
+      | where OperationName has_any ("Reset password", "Reset user password", "Change password", "Change user password", "password reset", "password change",
+            "Disable Strong Authentication", "Restore multifactor authentication", "Suspicious activity reported", "Fraud reported")
+          or (OperationName =~ "Update user" and Targets has_any ("StrongAuthenticationMethod", "StrongAuthenticationRequirement", "StrongAuthenticationUserDetails"))
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, ResultReason, Target = tostring(TargetResources[0].userPrincipalName), Actor, ActorIP
+      | sort by TimeGenerated desc
+
+  - name: Sign-ins by address
+    description: >-
+      Newest addresses first. Find ActorIP from the first query. One first seen shortly before the change, in a new country,
+      without MFA or with a risk level points to an attacker.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts)
+      | summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Successful = countif(ResultType == "0"),
+          Failed = countif(ResultType != "0"), WithoutMFA = countif(ResultType == "0" and AuthenticationRequirement =~ "singleFactorAuthentication"),
+          Risk = make_set_if(RiskLevelDuringSignIn, RiskLevelDuringSignIn in~ ("low", "medium", "high"), 3),
+          Apps = make_set(AppDisplayName, 10), Browsers = make_set(UserAgent, 3) by UserPrincipalName, IPAddress, Location, AutonomousSystemNumber
+      | sort by FirstSeen desc
+
+  - name: Methods used to sign in
+    description: >-
+      How the accounts proved who they are, newest method first. One first used after the change, only from ActorIP, is the
+      new method being used. Usual addresses and devices suggest a new phone.
+    techniques: [T1556.006]
+    tables: [SigninLogs]
+    query: |
+      SigninLogs
+      | where UserPrincipalName in~ (accounts)
+      | mv-expand Step = todynamic(AuthenticationDetails)
+      | extend Method = tostring(Step.authenticationMethod), Detail = tostring(Step.authenticationMethodDetail), Worked = tobool(Step.succeeded)
+      | where isnotempty(Method) and Method !~ "Previously satisfied"
+      | summarize FirstUsed = min(TimeGenerated), LastUsed = max(TimeGenerated), Worked = countif(Worked), Refused = countif(not(Worked)),
+          Addresses = make_set(IPAddress, 10), Countries = make_set(Location, 5) by UserPrincipalName, Method, Detail
+      | sort by FirstUsed desc
+
+  - name: Risk found by Entra ID
+    description: Risky sign-ins and leaked or guessed passwords. Needs the client's Entra ID P2 risk logs.
+    techniques: [T1078.004]
+    tables: [AADUserRiskEvents]
+    query: |
+      AADUserRiskEvents
+      | where UserPrincipalName in~ (accounts) or IpAddress in (addresses)
+      | summarize arg_max(TimeGenerated, *) by Id
+      | project ActivityDateTime, UserPrincipalName, RiskEventType, RiskLevel, RiskState, RiskDetail, IpAddress, Country = tostring(Location.countryOrRegion),
+          DetectionTimingType
+      | sort by ActivityDateTime desc
+
+  - name: Other accounts from the address
+    description: >-
+      Who else signed in from where the change was made. Tick every client and run it again: the same address at clients
+      that have nothing to do with each other is an attacker, or your own team's office or VPN.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where IPAddress in (addresses)
+      | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"), FirstSeen = min(TimeGenerated),
+          LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 10) by UserPrincipalName, IPAddress, Location
+      | sort by Successful desc, Failed desc
+
+  - name: What the accounts changed
+    description: Everything the accounts did in Entra ID, newest first. Compare what came after the change with what they did before.
+    techniques: [T1098]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | extend Changed = iff(isempty(tostring(TargetResources[0].userPrincipalName)), tostring(TargetResources[0].displayName),
+          tostring(TargetResources[0].userPrincipalName))
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Changed = make_set(Changed, 10)
+          by Actor, ActorIP, Category, OperationName, Result
+      | sort by LastSeen desc
+
+  - name: Ways back in
+    description: >-
+      Roles, app secrets, consents, devices, sign-in policies and federation changed by the accounts. Any of these after the
+      change makes it an incident until explained: removing the new method doesn't undo them.
+    techniques: [T1098.001, T1098.003, T1528, T1556.009, T1484.002]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | where OperationName has_any ("Add member to role", "Add eligible member to role", "Certificates and secrets management",
+          "Add service principal credentials", "Add app role assignment to service principal", "Consent to application", "Add delegated permission grant",
+          "Add owner to application", "Add owner to service principal", "Register device", "Add registered owner to device", "conditional access policy",
+          "Authentication Methods Policy", "authorization policy", "named location", "Set domain authentication", "Set federation settings on domain",
+          "Add user", "Invite external user", "Remove member from role", "Disable account", "Delete user")
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Changed = tostring(TargetResources[0].displayName), Targets = tostring(TargetResources)
+      | sort by TimeGenerated desc
+
+  - name: Azure access and changes
+    description: What the accounts did in Azure. Role assignments, elevateAccess, key and secret reads, and turned-off logging matter most.
+    techniques: [T1098.003, T1562.008]
+    tables: [AzureActivity]
+    query: |
+      AzureActivity
+      | where Caller in~ (accounts)
+      | extend Notable = OperationNameValue has_any ("roleAssignments", "elevateAccess", "listKeys", "vaults", "diagnosticSettings", "alertRules")
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Groups = make_set(ResourceGroup, 5)
+          by Notable, Caller, OperationNameValue, ActivityStatusValue, CallerIpAddress
+      | sort by Notable desc, LastSeen desc
+
+  - name: Other alerts on the accounts
+    description: A phishing, token, risky sign-in or password alert before the change turns a question into an incident.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description
+      | sort by TimeGenerated desc

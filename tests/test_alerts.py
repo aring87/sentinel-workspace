@@ -135,6 +135,25 @@ class FillTests(unittest.TestCase):
         for typed in (dict(accounts="a@b.com"), dict(domains="login.bad.example")):
             for job in hunts.fill(hunt, typed)[0]: self.assertEqual(kql_parser.check(job["text"]).errors, [], job["name"])
 
+    def test_the_sign_in_hunts_run_on_what_their_alerts_name(self):
+        """The spray rule names only addresses, and the methods rule may name only who made the change."""
+        both = dict(accounts="a@b.com, c@d.com", addresses="1.1.1.1")
+        for name, count, by_address, empty in (
+                ("Authentication methods changed for privileged account", 11, ["Sign-in methods changed", "Risk found by Entra ID", "Other accounts from the address"],
+                 ["Sign-in methods changed"]),
+                ("Password spray", 13, ["Passwords that worked", "The attempts from the addresses", "Accounts tried", "Every address that sprayed",
+                                        "Sprays spread over many addresses", "Attempts through AD FS", "Old protocols that skip MFA", "Risk found by Entra ID",
+                                        "Microsoft 365 use from the addresses", "Other alerts"], ["Every address that sprayed", "Sprays spread over many addresses"]),
+                ("Unfamiliar sign-in properties", 13, ["The flagged sign-ins", "Risk found by Entra ID", "Other accounts from the address",
+                                                      "Microsoft 365 use from the address", "Other alerts"], [])):
+            with self.subTest(name):
+                hunt = self.hunts[name]; self.assertEqual(alerts.fill(hunt, self.alert), both)
+                jobs, left_out, _ = hunts.fill(hunt, both); self.assertEqual((len(jobs), left_out), (count, []))
+                jobs = hunts.fill(hunt, dict(addresses="1.1.1.1"))[0]; self.assertEqual([job["name"] for job in jobs], by_address)
+                if empty: self.assertEqual([job["name"] for job in hunts.fill(hunt, {})[0]], empty)
+                for typed in (dict(addresses="1.1.1.1"), dict(accounts="a@b.com")):
+                    for job in hunts.fill(hunt, typed)[0]: self.assertEqual(kql_parser.check(job["text"]).errors, [], job["name"])
+
     def test_an_input_for_one_value_is_left_when_the_alert_names_several(self):
         hunt = dict(inputs=dict(who=dict(type="user"), ip=dict(type="ip"), note=dict(type="text")))
         self.assertEqual(alerts.fill(hunt, self.alert), dict(ip="1.1.1.1"))
@@ -147,6 +166,14 @@ class FillTests(unittest.TestCase):
         for title in ("A potentially malicious URL click was detected", "A user clicked through to a potentially malicious URL"):
             self.assertEqual(name(title), "Malicious URL click")
         self.assertEqual(name("Email messages containing malicious URL removed after delivery"), "IP, domain and file hash sweep")
+        for title in ("Authentication Methods Changed for Privileged Account", "Authentication Method Changed for Privileged Account"):
+            self.assertEqual(name(title), "Authentication methods changed for privileged account")
+        for title in ("Password Spray", "Password spray attack against Microsoft Entra ID application", "Password spray attack against ADFSSignInLogs",
+                      "Successful AWS Console Login from IP Address Observed Conducting Password Spray"):
+            self.assertEqual(name(title), "Password spray")
+        for title in ("Unfamiliar sign-in properties", "Correlate Unfamiliar sign-in properties & atypical travel alerts"):
+            self.assertEqual(name(title), "Unfamiliar sign-in properties")
+        self.assertEqual(name("Brute force attack against a password"), "Compromised account")
         self.assertEqual(name("MFA disabled for a user"), "Privileged role and sign-in method changes")
         self.assertEqual(name("Impossible travel activity"), "Compromised account")
         self.assertIsNone(name("Because of a controller"))  # Neither BEC nor role.

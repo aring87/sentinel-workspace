@@ -410,10 +410,13 @@ A hunt is a saved set of queries that run together. When several clients raise t
 4. Choose the next hunt, or switch to **One query** and write your own. It runs on all of them at once.
 
 The other hunts are **Compromised account**, **Privileged role and sign-in method changes**, **New user
-assigned to privileged role**, **Malicious URL click**, **IP, domain and file hash sweep** and **Suspicious inbox rules**.
-Two have a playbook that says how to judge the results and what to do next:
-[a new admin role](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md) and
-[a malicious URL click](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-MALICIOUS-URL-CLICK.md). Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
+assigned to privileged role**, **Malicious URL click**, **Authentication methods changed for privileged account**,
+**Password spray**, **Unfamiliar sign-in properties**, **IP, domain and file hash sweep** and **Suspicious inbox rules**.
+Playbooks say how to judge the results and what to do next, for
+[a new admin role](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md),
+[a malicious URL click](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-MALICIOUS-URL-CLICK.md), and
+[sign-in methods, password sprays and unfamiliar sign-ins](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-SIGN-IN-ALERTS.md).
+Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
 **View queries** shows what a hunt runs.
 
 **What a square says.** A red number is how many rows were found (**+** means there are more). **0** means

@@ -1,0 +1,189 @@
+name: Unfamiliar sign-in properties
+description: >-
+  Is it the person on a new phone, trip or VPN, or someone else? Compares the flagged sign-in with the networks, countries and
+  devices the account used in the last 30 days, then shows what was done afterwards.
+lookback: 30d
+alerts: [unfamiliar, unfamiliar sign-in, unfamiliar sign-in properties, sign-in properties, unfamiliar location, unfamiliar features]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    hint: Who signed in
+  addresses:
+    label: IP addresses
+    type: ip_list
+    hint: Where the sign-in came from
+queries:
+  - name: The flagged sign-ins
+    description: >-
+      Start here. "Signed in" without MFA is the worst case. "Password right, then stopped" still means the password is known to
+      someone. Interactive false means a saved session was used: if the address is unknown too, suspect a stolen token.
+    techniques: [T1078.004, T1550.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true (SigninLogs | extend DeviceText = tostring(DeviceDetail)), (AADNonInteractiveUserSignInLogs | extend DeviceText = tostring(DeviceDetail))
+      | where UserPrincipalName in~ (accounts) or IPAddress in (addresses)
+      | where IPAddress in (addresses) or RiskLevelDuringSignIn in~ ("low", "medium", "high") or RiskEventTypes_V2 has "unfamiliarFeatures"
+      | extend Outcome = case(
+          ResultType == "0", "Signed in",
+          ResultType in ("50055", "50072", "50074", "50076", "50079", "50105", "50140", "50144", "50158", "53000", "53001", "53003", "53004", "500121"), "Password right, then stopped",
+          "Failed"), DeviceInfo = parse_json(DeviceText)
+      | project TimeGenerated, UserPrincipalName, Outcome, Required = AuthenticationRequirement, Interactive = IsInteractive, IPAddress, Location,
+          Network = AutonomousSystemNumber, AppDisplayName, ResourceDisplayName, ResultType, ResultDescription, Risk = RiskLevelDuringSignIn,
+          RiskTypes = RiskEventTypes_V2, Device = tostring(DeviceInfo.displayName), System = tostring(DeviceInfo.operatingSystem),
+          Browser = tostring(DeviceInfo.browser), Managed = tostring(DeviceInfo.isManaged), UserAgent, CorrelationId
+      | sort by TimeGenerated desc
+
+  - name: Networks and countries they use
+    description: >-
+      Newest first. If the flagged sign-in's network and country have been used on many days, it is probably the person. First
+      seen that day, with success, is not. A hosting company instead of a home or mobile provider is a bad sign.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts)
+      | summarize DaysUsed = dcountif(startofday(TimeGenerated), ResultType == "0"), Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"),
+          FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Addresses = make_set(IPAddress, 10)
+          by UserPrincipalName, Network = AutonomousSystemNumber, Location
+      | sort by FirstSeen desc
+
+  - name: Devices and browsers they use
+    description: >-
+      Newest first. A managed device the account has used before clears most of these alerts. A browser or system seen only
+      in the flagged sign-in does the opposite.
+    techniques: [T1078.004]
+    tables: [SigninLogs]
+    query: |
+      SigninLogs
+      | where UserPrincipalName in~ (accounts) and ResultType == "0"
+      | summarize DaysUsed = dcount(startofday(TimeGenerated)), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Addresses = make_set(IPAddress, 10)
+          by UserPrincipalName, Device = tostring(DeviceDetail.displayName), System = tostring(DeviceDetail.operatingSystem),
+          Browser = tostring(split(tostring(DeviceDetail.browser), " ")[0]), Managed = tostring(DeviceDetail.isManaged), Compliant = tostring(DeviceDetail.isCompliant)
+      | sort by FirstSeen desc
+
+  - name: One session in two places
+    description: >-
+      Sessions used from more than one country or network. An attacker with a stolen session shows here with no password or MFA
+      step of their own. A phone moving between Wi-Fi and mobile data does too, but stays in one country.
+    techniques: [T1550.004, T1539]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts) and ResultType == "0" and isnotempty(SessionId)
+      | summarize Countries = dcount(Location), Networks = dcount(AutonomousSystemNumber), CountryList = make_set(Location, 10), Addresses = make_set(IPAddress, 15),
+          Browsers = make_set(UserAgent, 5), Apps = make_set(AppDisplayName, 10), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by UserPrincipalName, SessionId
+      | where Countries > 1 or Networks > 1
+      | sort by Countries desc, LastSeen desc
+
+  - name: Risk found by Entra ID
+    description: >-
+      Every risk on the accounts and addresses. Unfamiliar sign-in properties together with atypical travel, an anomalous token
+      or a leaked password is far stronger than any of them alone. Needs the client's Entra ID P2 risk logs.
+    techniques: [T1078.004]
+    tables: [AADUserRiskEvents]
+    query: |
+      AADUserRiskEvents
+      | where UserPrincipalName in~ (accounts) or IpAddress in (addresses)
+      | summarize arg_max(TimeGenerated, *) by Id
+      | project ActivityDateTime, UserPrincipalName, RiskEventType, RiskLevel, RiskState, RiskDetail, IpAddress, Country = tostring(Location.countryOrRegion),
+          DetectionTimingType, AdditionalInfo
+      | sort by ActivityDateTime desc
+
+  - name: Is the account still at risk
+    description: >-
+      The latest state. "atRisk" means nobody has dealt with it. "remediated" means the person passed a password change or MFA,
+      and "dismissed" that an admin closed it.
+    tables: [AADRiskyUsers]
+    query: |
+      AADRiskyUsers
+      | where UserPrincipalName in~ (accounts)
+      | summarize arg_max(TimeGenerated, RiskState, RiskLevel, RiskDetail, RiskLastUpdatedDateTime) by UserPrincipalName
+      | project UserPrincipalName, RiskState, RiskLevel, RiskDetail, RiskLastUpdatedDateTime
+
+  - name: Other accounts from the address
+    description: >-
+      Several colleagues from one address suggest an office, hotel or VPN. Many failed accounts suggest a password spray. Tick
+      every client and run it again to see whether other clients were touched.
+    techniques: [T1078.004, T1110.003]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where IPAddress in (addresses)
+      | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"), FirstSeen = min(TimeGenerated),
+          LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 10) by UserPrincipalName, IPAddress, Location
+      | sort by Successful desc, Failed desc
+
+  - name: MFA, password and device changes
+    description: A sign-in method or device added soon after the flagged sign-in is how an attacker stays. Treat it as an incident until explained.
+    techniques: [T1098.005, T1556.006]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Targets = tostring(TargetResources)
+      | where OperationName has_any ("security info", "Passkey", "Reset password", "Reset user password", "Change password", "Change user password",
+            "Suspicious activity reported", "Fraud reported", "passwordless phone sign-in credential", "Add registered owner to device", "Register device")
+          or (OperationName =~ "Update user" and Targets has_any ("StrongAuthenticationMethod", "StrongAuthenticationRequirement", "StrongAuthenticationUserDetails"))
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, ResultReason, Target = tostring(TargetResources[0].userPrincipalName), Actor, ActorIP
+      | sort by TimeGenerated desc
+
+  - name: App consents, roles and policies
+    description: Access the accounts gave. A password reset doesn't take any of it away.
+    techniques: [T1528, T1098.001, T1098.003]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | where OperationName has_any ("Consent to application", "Add delegated permission grant", "Add app role assignment", "Add member to role",
+          "Add eligible member to role", "Certificates and secrets management", "Add service principal credentials", "Add owner to application",
+          "Add owner to service principal", "conditional access policy", "Add user", "Invite external user")
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Changed = tostring(TargetResources[0].displayName), Targets = tostring(TargetResources)
+      | sort by TimeGenerated desc
+
+  - name: Mailbox rules and settings
+    description: Forwarding, inbox rules and mailbox access set by the accounts. Compare ClientIP with the flagged address.
+    techniques: [T1564.008, T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts)
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules", "Set-Mailbox", "Add-MailboxPermission", "Add-RecipientPermission")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Microsoft 365 use from the address
+    description: Files opened and mail read from where the flagged sign-in came from. If it wasn't the person, this is what was reached.
+    techniques: [T1530, T1114.002]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where ClientIP has_any (addresses)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Items = make_set(OfficeObjectId, 10)
+          by UserId, ClientIP, OfficeWorkload, Operation
+      | sort by LastSeen desc
+
+  - name: Email sent by day
+    description: A sudden jump after the flagged sign-in, mostly outside the company, may be phishing sent from the account.
+    techniques: [T1534]
+    tables: [EmailEvents]
+    query: |
+      EmailEvents
+      | where SenderFromAddress in~ (accounts)
+      | summarize Messages = count(), Recipients = dcount(RecipientEmailAddress), Subjects = make_set(Subject, 10)
+          by Day = bin(TimeGenerated, 1d), SenderFromAddress, EmailDirection
+      | sort by Day desc
+
+  - name: Other alerts
+    description: Phishing or a malicious link before the sign-in, or an inbox rule after it, turns a question into an incident.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts) or Entities has_any (addresses)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description
+      | sort by TimeGenerated desc
