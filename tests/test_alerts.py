@@ -120,6 +120,18 @@ class FillTests(unittest.TestCase):
         self.assertEqual(only(), ["Roles given and how"])  # An alert that names only an app still shows the role.
         self.assertEqual(only(addresses="1.1.1.1"), ["Roles given and how", "Other accounts from the address"])
 
+    def test_the_url_click_hunt_takes_who_clicked_and_where_the_link_goes(self):
+        hunt = self.hunts["Malicious URL click"]
+        typed = alerts.fill(hunt, dict(self.alert, domain=["login.bad.example"]))
+        self.assertEqual(typed, dict(accounts="a@b.com, c@d.com", domains="login.bad.example"))
+        jobs, left_out, _ = hunts.fill(hunt, typed); self.assertEqual((len(jobs), left_out), (13, []))
+        only = lambda **typed: [job["name"] for job in hunts.fill(hunt, typed)[0]]
+        for typed in (dict(accounts="a@b.com"), dict(domains="login.bad.example")):  # Either is enough for the first two.
+            self.assertEqual(only(**typed)[:2], ["Clicks on the link", "Emails with the link"])
+        self.assertNotIn("Sign-ins by address", only(domains="login.bad.example"))
+        for typed in (dict(accounts="a@b.com"), dict(domains="login.bad.example")):
+            for job in hunts.fill(hunt, typed)[0]: self.assertEqual(kql_parser.check(job["text"]).errors, [], job["name"])
+
     def test_an_input_for_one_value_is_left_when_the_alert_names_several(self):
         hunt = dict(inputs=dict(who=dict(type="user"), ip=dict(type="ip"), note=dict(type="text")))
         self.assertEqual(alerts.fill(hunt, self.alert), dict(ip="1.1.1.1"))
@@ -129,6 +141,9 @@ class FillTests(unittest.TestCase):
         self.assertEqual(name(ROLE), "Privileged role and sign-in method changes"); self.assertEqual(name(INBOX), "Suspicious inbox rules")
         for title in ("New User Assigned to Privileged Role", "User Assigned New Privileged Role"):
             self.assertEqual(name(title), "New user assigned to privileged role")
+        for title in ("A potentially malicious URL click was detected", "A user clicked through to a potentially malicious URL"):
+            self.assertEqual(name(title), "Malicious URL click")
+        self.assertEqual(name("Email messages containing malicious URL removed after delivery"), "IP, domain and file hash sweep")
         self.assertEqual(name("MFA disabled for a user"), "Privileged role and sign-in method changes")
         self.assertEqual(name("Impossible travel activity"), "Compromised account")
         self.assertIsNone(name("Because of a controller"))  # Neither BEC nor role.

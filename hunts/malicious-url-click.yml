@@ -1,0 +1,198 @@
+name: Malicious URL click
+description: >-
+  Did the click reach the site, who else got the link, and was the account or device used afterwards? Take shared sites,
+  such as sharepoint.com, out of Domains, or everyone who uses them is listed.
+lookback: 14d
+alerts: [malicious URL, URL click, click, clicked]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    hint: Who clicked
+  domains:
+    label: Domains
+    type: domain_list
+    hint: Where the link goes
+queries:
+  - name: Clicks on the link
+    description: >-
+      Start here. Reached means that Safe Links let the click through or the person chose to continue. ThreatAtClick is what
+      was known at that moment: empty doesn't mean safe, because this alert often comes up to 48 hours later. Everyone who
+      clicked is listed, not only the accounts in the alert. "devicelogin" in Redirects is a device code phish.
+    techniques: [T1566.002, T1204.001]
+    tables: [UrlClickEvents]
+    query: |
+      UrlClickEvents
+      | extend ToDomains = Url has_any (domains) or UrlChain has_any (domains)
+      | where ToDomains or (AccountUpn in~ (accounts) and isnotempty(ThreatTypes))
+      | extend Continued = tostring(IsClickedThrough) in~ ("true", "1")
+      | extend Reached = ActionType =~ "ClickAllowed" or Continued
+      | project TimeGenerated, AccountUpn, Reached, Continued, ActionType, ThreatAtClick = ThreatTypes, Url, Redirects = UrlChain, Workload,
+          IPAddress, NetworkMessageId
+      | sort by Reached desc, TimeGenerated desc
+
+  - name: Emails with the link
+    description: >-
+      Every sender and subject that carried it, and who got it. Delivered counts those that reached a mailbox. Intra-org
+      means that a colleague's account sent it: treat that account as taken over too.
+    techniques: [T1566.002, T1534]
+    tables: [EmailUrlInfo, EmailEvents, UrlClickEvents]
+    query: |
+      let Messages = union isfuzzy=true
+          (EmailUrlInfo | where UrlDomain has_any (domains) | project NetworkMessageId),
+          (UrlClickEvents | where AccountUpn in~ (accounts) and isnotempty(ThreatTypes) | project NetworkMessageId)
+        | where isnotempty(NetworkMessageId) and NetworkMessageId != "00000000-0000-0000-0000-000000000000"
+        | distinct NetworkMessageId;
+      EmailEvents
+      | where NetworkMessageId in (Messages)
+      | summarize Recipients = dcount(RecipientEmailAddress), Delivered = dcountif(RecipientEmailAddress, DeliveryAction in~ ("Delivered", "Junked")),
+          FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), SentTo = make_set(RecipientEmailAddress, 50),
+          Locations = make_set(LatestDeliveryLocation, 5), Threats = make_set_if(ThreatTypes, isnotempty(ThreatTypes), 5),
+          SenderIPs = make_set_if(SenderIPv4, isnotempty(SenderIPv4), 5)
+          by SenderFromAddress, SenderMailFromAddress, Subject, EmailDirection
+      | sort by Delivered desc
+
+  - name: Emails removed afterwards
+    description: >-
+      What automatic clean-up (ZAP) or an admin did with those emails after delivery. Emails delivered but not listed here
+      may still be in mailboxes.
+    tables: [EmailPostDeliveryEvents, EmailUrlInfo]
+    query: |
+      let Messages = EmailUrlInfo
+        | where UrlDomain has_any (domains)
+        | distinct NetworkMessageId;
+      EmailPostDeliveryEvents
+      | where NetworkMessageId in (Messages)
+      | project TimeGenerated, RecipientEmailAddress, ActionType, Action, ActionTrigger, ActionResult, DeliveryLocation, NetworkMessageId
+      | sort by TimeGenerated desc
+
+  - name: Sign-ins by address
+    description: >-
+      Newest addresses first. A successful sign-in from a new address or country minutes to days after the click means that
+      the password or session was stolen, even with MFA. DeviceCode above 0 is suspicious for most people.
+    techniques: [T1078.004, T1557, T1539]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts)
+      | summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Successful = countif(ResultType == "0"),
+          Failed = countif(ResultType != "0"), DeviceCode = countif(AuthenticationProtocol =~ "deviceCode"),
+          Risk = make_set_if(RiskLevelDuringSignIn, RiskLevelDuringSignIn in~ ("low", "medium", "high"), 3),
+          Apps = make_set(AppDisplayName, 10), Browsers = make_set(UserAgent, 3) by UserPrincipalName, IPAddress, Location
+      | sort by FirstSeen desc
+
+  - name: MFA, device and app consent changes
+    description: >-
+      A sign-in method, device or app consent added after the click is how an attacker stays in after a password reset.
+    techniques: [T1098.005, T1556.006, T1528]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where OperationName has_any ("security info", "Reset password", "Reset user password", "Change password", "Change user password",
+            "Add passwordless phone sign-in credential", "Add registered owner to device", "Register device", "Consent to application",
+            "Add delegated permission grant", "Add app role assignment")
+          or (OperationName =~ "Update user" and Targets has_any ("StrongAuthenticationMethod", "StrongAuthenticationRequirement", "StrongAuthenticationUserDetails"))
+      | where Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Target = iff(isempty(tostring(TargetResources[0].userPrincipalName)),
+          tostring(TargetResources[0].displayName), tostring(TargetResources[0].userPrincipalName)), Targets
+      | sort by TimeGenerated desc
+
+  - name: Inbox rules and forwarding
+    description: >-
+      Rules that delete, move or forward mail after the click are the usual next step in invoice fraud. Read Parameters.
+    techniques: [T1564.008, T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts)
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule", "Enable-InboxRule", "UpdateInboxRules", "Set-Mailbox", "Add-MailboxPermission",
+          "Add-MailboxFolderPermission")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, OfficeObjectId, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Email the accounts sent
+    description: >-
+      The same subject to many people after the click, above all with links in it, means that the account is passing the phish on.
+    techniques: [T1534]
+    tables: [EmailEvents]
+    query: |
+      EmailEvents
+      | where SenderFromAddress in~ (accounts)
+      | summarize Recipients = dcount(RecipientEmailAddress), WithLinks = countif(UrlCount > 0), FirstSent = min(TimeGenerated),
+          LastSent = max(TimeGenerated), Threats = make_set_if(ThreatTypes, isnotempty(ThreatTypes), 5), SenderIPs = make_set_if(SenderIPv4, isnotempty(SenderIPv4), 5)
+          by SenderFromAddress, Subject, EmailDirection
+      | sort by Recipients desc
+
+  - name: Files opened by address
+    description: SharePoint and OneDrive use. Look for many downloads from an address that is also new in Sign-ins by address.
+    techniques: [T1530]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts)
+      | where Operation in~ ("FileDownloaded", "FileSyncDownloadedFull", "FileAccessed", "FilePreviewed", "AnonymousLinkCreated", "SharingSet")
+      | summarize Downloads = countif(Operation in~ ("FileDownloaded", "FileSyncDownloadedFull")), Events = count(), Files = dcount(OfficeObjectId), FirstSeen = min(TimeGenerated),
+          LastSeen = max(TimeGenerated), Operations = make_set(Operation, 6), Sites = make_set(Site_Url, 5) by UserId, ClientIP
+      | sort by Downloads desc, Events desc
+
+  - name: Devices that connected to the site
+    description: >-
+      Shows that a device really reached it, also for clicks that Safe Links didn't see. A program that isn't a browser or
+      a mail app is a bad sign.
+    techniques: [T1204.001, T1071.001]
+    tables: [DeviceNetworkEvents]
+    query: |
+      DeviceNetworkEvents
+      | where RemoteUrl has_any (domains)
+      | summarize Connections = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Actions = make_set(ActionType, 5),
+          RemoteIPs = make_set(RemoteIP, 10) by DeviceName, InitiatingProcessAccountUpn, InitiatingProcessFileName, RemoteUrl
+      | sort by LastSeen desc
+
+  - name: Files downloaded from the site
+    description: Search the hashes on every client with the IP, domain and file hash sweep.
+    techniques: [T1204.002, T1105]
+    tables: [DeviceFileEvents]
+    query: |
+      DeviceFileEvents
+      | where FileOriginUrl has_any (domains) or FileOriginReferrerUrl has_any (domains)
+      | project TimeGenerated, DeviceName, Account = InitiatingProcessAccountUpn, FileName, FolderPath, SHA256, FileOriginUrl, FileOriginReferrerUrl
+      | sort by TimeGenerated desc
+
+  - name: Suspicious commands on their devices
+    description: >-
+      Scripts and downloaders started from a browser, a mail app or the Run box. A web page that tells people to paste a
+      command to prove they are human (ClickFix) looks like this. Some IT tools do too.
+    techniques: [T1204.004, T1059.001, T1218.005]
+    tables: [DeviceProcessEvents]
+    query: |
+      DeviceProcessEvents
+      | where AccountUpn in~ (accounts)
+      | where InitiatingProcessFileName in~ ("explorer.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "outlook.exe", "olk.exe", "ms-teams.exe")
+      | where FileName in~ ("powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe", "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe",
+          "msiexec.exe", "curl.exe", "certutil.exe", "bitsadmin.exe")
+      | where ProcessCommandLine has_any ("http", "https", "iex", "Invoke-Expression", "Invoke-WebRequest", "DownloadString", "FromBase64String")
+          or ProcessCommandLine matches regex @"(?i)\s[-/]e(c|nc|ncodedcommand)?\s" or ProcessCommandLine contains "\\Downloads\\" or ProcessCommandLine contains "\\Temp\\"
+      | project TimeGenerated, DeviceName, AccountUpn, StartedBy = InitiatingProcessFileName, FileName, ProcessCommandLine, SHA256
+      | sort by TimeGenerated desc
+
+  - name: Firewall and proxy traffic to the site
+    description: For devices without Defender. Look at Actions to see whether it was blocked.
+    techniques: [T1071.001]
+    tables: [CommonSecurityLog]
+    query: |
+      CommonSecurityLog
+      | where RequestURL has_any (domains) or DestinationHostName has_any (domains)
+      | summarize Events = count(), SentBytes = sum(SentBytes), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Actions = make_set(DeviceAction, 10) by SourceIP, SourceUserName, DestinationHostName, DeviceVendor
+      | sort by LastSeen desc
+
+  - name: Other alerts on the accounts
+    description: A risky sign-in, token, inbox rule or malware alert after the click makes it an incident.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description
+      | sort by TimeGenerated desc
