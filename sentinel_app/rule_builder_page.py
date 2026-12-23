@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import advice
 from . import kql_check
+from . import kql_parser
 from . import query_runner
 from . import rule_drafts as drafts
 from . import rule_schema
@@ -131,7 +132,7 @@ def collect_issues(form):
     if not text("query"): add("query must be nonempty")
     elif text("query").endswith("|"): add("dangling pipe")
     else:  # Only what KQL always rejects; the line under the query box shows the warnings too.
-        errors = kql_check.check(form["query"]).errors
+        errors = kql_parser.check(form["query"]).errors
         if errors: found.setdefault("query", str(errors[0]) + (f" ({len(errors) - 1} more under the query box)"
                                                                if len(errors) > 1 else ""))
     if form.get("kind") != "NRT":
@@ -1038,6 +1039,9 @@ class RuleBuilderPage:
         self.test_button = ttk.Button(row, text="Run test query", style="Secondary.TButton", command=self.run_test)
         self.test_button.pack(side="left", anchor="n")
         kit.tooltip(self.test_button, "")
+        self.tune_button = ttk.Button(row, text="Test in all clients…", style="Ghost.TButton", command=self.tune)
+        self.tune_button.pack(side="right", anchor="n", padx=(px(12), 0))
+        kit.tooltip(self.tune_button, "Open this rule in Rule tuning and count the alerts it would raise in each client")
         self.test_hint = tk.StringVar()
         # width=1: the label wraps to the room beside the button instead of widening the row.
         hint = ttk.Label(row, textvariable=self.test_hint, style="Hint.TLabel", justify="left", width=1)
@@ -1056,6 +1060,11 @@ class RuleBuilderPage:
         self.test_frame = self.test_tree = None  # A table built for each result's columns.
         self.texts["query"].bind("<Shift-Return>", self.test_key)
         self.sync_test()
+
+    def tune(self):
+        if self.app.busy: return
+        self.app.tuning_page.take_from_builder()
+        if self.texts["query"].get("1.0", "end").strip(): self.app.show_page("tuning")
 
     def test_blocked(self):
         """Why a test query can't run now (no workspace, or an Azure Government one), or None."""
@@ -1117,7 +1126,7 @@ class RuleBuilderPage:
         try:
             if reason: raise Stop(reason)
             query_runner.capped_query(query)  # An empty query or a dangling | is explained without asking Azure.
-            errors = kql_check.check(query).errors  # So is anything else KQL always rejects.
+            errors = kql_parser.check(query).errors  # So is anything else KQL always rejects.
             if errors: raise Stop("Fix the query first. " + str(errors[0]))
         except Stop as error:
             self.test_failed(error, None, query); return

@@ -356,7 +356,7 @@ class DesktopTests(unittest.TestCase):
     def test_navigation_offers_every_section(self):
         root=tk.Tk();root.withdraw();self.addCleanup(self.close_root,root)
         app=self.make_app(root)
-        self.assertEqual([item["title"].cget("text") for item in app.nav],["Connect","Onboarding","Rules","Rule builder","Audit","Query clients"])
+        self.assertEqual([item["title"].cget("text") for item in app.nav],["Connect","Onboarding","Rules","Rule builder","Audit","Query clients","Rule tuning"])
         for removed in ("audit_start","label","managing_tenant_id"):
             self.assertNotIn(removed,app.vars)
         root.deiconify();root.update()
@@ -384,7 +384,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(app.vars["client_name"].get(),"Example client")
         self.assertIsNone(app.workspace)
         self.assertIsNone(app.session)
-        self.assertEqual(len(app.tabs.tabs()),6)
+        self.assertEqual(len(app.tabs.tabs()),7)
     def test_new_client_dialog_validates_tenant(self):
         root=tk.Tk();root.withdraw();self.addCleanup(self.close_root,root)
         app=ui.App(root)

@@ -9,6 +9,7 @@ from tkinter import filedialog, ttk
 
 from . import client_query as fleet
 from . import kql_check
+from . import kql_parser
 from . import query_runner
 from . import ui_kit as kit
 from .assignment_dialog import ClientPicker
@@ -348,7 +349,7 @@ class QueryPage(ClientPicker):
         query = self.text.get("1.0", "end-1c")
         try:
             fleet.prepared(query, DEFAULT_LIMIT)  # An empty query or a dangling | is explained without asking Azure.
-            errors = kql_check.check(query).errors
+            errors = kql_parser.check(query).errors
             if errors: raise query_runner.Stop("Fix the query first. " + str(errors[0]))
         except query_runner.Stop as error:
             self.check_kql(); self.say(str(error), "danger"); self.text.focus_set(); return
