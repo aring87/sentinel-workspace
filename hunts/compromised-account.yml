@@ -1,12 +1,14 @@
 name: Compromised account
 description: >-
-  What one account did: where it signed in from, changes to its MFA, app consents, mailbox rules, file
+  What accounts did: where they signed in from, changes to their MFA, app consents, mailbox rules, file
   downloads, email sent and Azure changes. The results show activity to review, not proof of compromise.
 lookback: 14d
+alerts: [sign-in, signin, logon, login, password, brute, impossible travel, atypical travel, unfamiliar, anonymous, leaked, token,
+         compromised, risky user, account]
 inputs:
-  account:
-    label: Account
-    type: user
+  accounts:
+    label: Accounts
+    type: user_list
     required: true
     hint: user@company.com
 queries:
@@ -16,10 +18,10 @@ queries:
     tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
     query: |
       union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
-      | where UserPrincipalName =~ account
+      | where UserPrincipalName in~ (accounts)
       | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"),
           FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 15)
-          by IPAddress, Location
+          by UserPrincipalName, IPAddress, Location
       | sort by FirstSeen desc
 
   - name: Wrong passwords and lockouts
@@ -28,9 +30,9 @@ queries:
     tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
     query: |
       union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
-      | where UserPrincipalName =~ account and ResultType in ("50126", "50053", "50055", "50056")
+      | where UserPrincipalName in~ (accounts) and ResultType in ("50126", "50053", "50055", "50056")
       | summarize Failures = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
-          by IPAddress, Location, ResultType, ResultDescription
+          by UserPrincipalName, IPAddress, Location, ResultType, ResultDescription
       | sort by Failures desc
 
   - name: MFA and password changes
@@ -41,19 +43,19 @@ queries:
       AuditLogs
       | where OperationName has_any ("security info", "StrongAuthentication", "password", "Register device", "Add registered")
       | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
-      | where Actor =~ account or tostring(TargetResources) has account
+      | where Actor in~ (accounts) or tostring(TargetResources) has_any (accounts)
       | project TimeGenerated, OperationName, Result, ResultReason, Actor, ActorIP, TargetResources
       | sort by TimeGenerated desc
 
   - name: App consents
-    description: Apps the account allowed to use its data.
+    description: Apps the accounts allowed to use their data.
     techniques: [T1528]
     tables: [AuditLogs]
     query: |
       AuditLogs
       | where OperationName has_any ("Consent to application", "delegated permission grant", "app role assignment grant to user")
       | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
-      | where Actor =~ account or tostring(TargetResources) has account
+      | where Actor in~ (accounts) or tostring(TargetResources) has_any (accounts)
       | project TimeGenerated, OperationName, Result, Actor, ActorIP, App = tostring(TargetResources[0].displayName),
           TargetResources
       | sort by TimeGenerated desc
@@ -64,9 +66,9 @@ queries:
     tables: [OfficeActivity]
     query: |
       OfficeActivity
-      | where UserId =~ account
+      | where UserId in~ (accounts)
       | where Operation in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules", "Set-Mailbox", "Add-MailboxPermission")
-      | project TimeGenerated, Operation, ResultStatus, ClientIP, Parameters
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
       | sort by TimeGenerated desc
 
   - name: File downloads by hour
@@ -75,9 +77,9 @@ queries:
     tables: [OfficeActivity]
     query: |
       OfficeActivity
-      | where UserId =~ account and Operation in~ ("FileDownloaded", "FileSyncDownloadedFull")
+      | where UserId in~ (accounts) and Operation in~ ("FileDownloaded", "FileSyncDownloadedFull")
       | summarize Downloads = count(), Files = dcount(OfficeObjectId), Sites = make_set(Site_Url, 5)
-          by Hour = bin(TimeGenerated, 1h), ClientIP
+          by Hour = bin(TimeGenerated, 1h), UserId, ClientIP
       | sort by Downloads desc
 
   - name: Email sent by day
@@ -86,28 +88,28 @@ queries:
     tables: [EmailEvents]
     query: |
       EmailEvents
-      | where SenderFromAddress =~ account
+      | where SenderFromAddress in~ (accounts)
       | summarize Messages = count(), Recipients = dcount(RecipientEmailAddress), Subjects = make_set(Subject, 10)
-          by Day = bin(TimeGenerated, 1d), EmailDirection
+          by Day = bin(TimeGenerated, 1d), SenderFromAddress, EmailDirection
       | sort by Day desc
 
   - name: Azure changes
-    description: Azure management operations by the account.
+    description: Azure management operations by the accounts.
     techniques: [T1578]
     tables: [AzureActivity]
     query: |
       AzureActivity
-      | where Caller =~ account
+      | where Caller in~ (accounts)
       | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
-          by OperationNameValue, ActivityStatusValue, CallerIpAddress, ResourceGroup
+          by Caller, OperationNameValue, ActivityStatusValue, CallerIpAddress, ResourceGroup
       | sort by LastSeen desc
 
-  - name: Alerts that name the account
+  - name: Alerts that name the accounts
     description: Alerts from every product connected to the workspace.
     tables: [SecurityAlert]
     query: |
       SecurityAlert
-      | where Entities has account or CompromisedEntity =~ account
-      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description) by SystemAlertId
-      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description, CompromisedEntity) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description
       | sort by TimeGenerated desc

@@ -266,7 +266,7 @@ class PageTests(Offline):
     def open(self, answers=None, query="T | take 5", **extra):
         self.app.session = self.azure = Azure(self.temp.name, answers)
         self.app.catalog_page.snapshot = library(**extra); self.app.catalog_page.render()
-        self.app.show_page("query"); self.root.update()
+        self.page.mode.set("query"); self.app.show_page("query"); self.root.update()
         self.until(lambda: self.page.looked is self.app.session and not self.app.busy)
         ui.kit.set_text(self.page.text, query)
 

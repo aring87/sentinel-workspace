@@ -43,11 +43,12 @@ class HuntView:
         top = ttk.Frame(body, style="Card.TFrame"); top.pack(fill="x")
         self.choice = tk.StringVar()
         self.box = ttk.Combobox(top, textvariable=self.choice, state="readonly", width=34)
-        self.box.pack(side="left"); self.box.bind("<MouseWheel>", lambda event: "break")
+        self.box.bind("<MouseWheel>", lambda event: "break")
         self.box.bind("<<ComboboxSelected>>", lambda event: self.pick())
         kit.tooltip(self.box, "A hunt is a saved set of queries")
         for text, command in (("My hunts folder", self.open_folder), ("View queries", self.view_queries)):
             kit.link(top, text, command, COLORS["accent"], COLORS["accent_hover"], COLORS["card"]).pack(side="right", padx=(px(14), 0))
+        self.box.pack(side="left", fill="x", expand=True)  # Hunts have long names; the links keep their room.
         # What the hunt is for, or what has to be put right first.
         self.about = self.line(body); self.about.pack(fill="x", pady=(px(6), px(4)))
         self.area = kit.ScrollArea(body); self.area.frame.pack(fill="x")
@@ -175,16 +176,17 @@ class HuntView:
             kit.alert(self.app.root, "My hunts folder", "The folder couldn't be made.", details=str(error)); return
         self.app.open_path(self.folder, "My hunts folder")
 
-    def view_queries(self):
+    def view_queries(self, hunt=None):
         """Every query of the hunt, to read before running it."""
-        if not self.hunt: return
-        window = tk.Toplevel(self.app.root); window.title(self.hunt["name"]); window.configure(bg=COLORS["card"])
+        hunt = hunt or self.hunt
+        if not hunt: return
+        window = tk.Toplevel(self.app.root); window.title(hunt["name"]); window.configure(bg=COLORS["card"])
         body = ttk.Frame(window, style="Card.TFrame", padding=px(20)); body.pack(fill="both", expand=True)
-        ttk.Label(body, text=self.hunt["name"], style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(body, text=hunt["name"], style="CardTitle.TLabel").pack(anchor="w")
         actions, (close,) = kit.action_row(body, close=("Close", window.destroy)); actions.pack(side="bottom", fill="x", pady=(px(12), 0))
         frame, text = kit.text_area(body, 20, readonly=True, wrap="none"); frame.pack(fill="both", expand=True, pady=(px(10), 0))
         parts = []
-        for number, query in enumerate(self.hunt["queries"], 1):
+        for number, query in enumerate(hunt["queries"], 1):
             notes = [f"// {number}. {query['name']}", query["description"] and "// " + query["description"], "// Reads " + ", ".join(query["tables"])
                      + (f"  ·  {', '.join(query['techniques'])}" if query["techniques"] else "")]
             parts.append("\n".join(filter(None, notes + [query["query"]])))
@@ -250,6 +252,17 @@ class HuntView:
         return self.client_status(target)[0], text, "\n\n".join(dict.fromkeys(result["raw"] for _, result in found if result["raw"]))
 
     # ------------------------------------------------------------- run
+    def start(self, hunt, typed, seconds):
+        """Run ``hunt`` on the ticked clients with ``typed`` in its inputs, for an alert found in the last ``seconds``:
+        it reads at least that far back. An input still needed is asked for here."""
+        self.page.mode.set("hunt")
+        hunt = next((other for other in self.hunts if other["path"] == hunt["path"]), None)  # The files were just read again.
+        if not hunt: return
+        self.typed[hunt["path"]] = dict(typed)
+        self.clear(); self.show_hunt(hunt)
+        self.range.set(next(label for label, value in RANGES.items() if value == max(seconds, hunt["seconds"])))
+        self.run()
+
     def run(self):
         page, session, hunt = self.page, self.app.session, self.hunt
         if not hunt: return

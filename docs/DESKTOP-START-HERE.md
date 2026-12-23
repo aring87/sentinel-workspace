@@ -322,9 +322,25 @@ audit clears the list until you run it for that one.
 
 ## Query clients
 
-**Query clients** runs one KQL query, or a whole hunt, on every client at once or only on the clients
-you tick. It only reads: nothing in any tenant changes. **One query** and **Hunt** at the top switch
-between the two; the ticked clients stay the same.
+**Query clients** lists every client's alerts, and runs a hunt or your own KQL query on every client at
+once or only on the clients you tick. It only reads: nothing in any tenant changes. **Alerts**, **One
+query** and **Hunt** at the top switch between the three; the ticked clients stay the same.
+
+### Alerts: from an alert to a hunt
+
+The page opens on the alerts of the last 24 hours, one line for each alert title, those at the most clients
+first. It reads them once after you sign in; **Refresh** (F5) reads them again.
+
+1. Select an alert. The clients that have it are ticked and move to the top of the client list.
+2. Check **Hunt** under the list. The app offers the one made for that kind of alert, such as **Privileged
+   role and sign-in method changes**; choose another if you like. The line below says which accounts,
+   addresses, domains or file hashes the hunt gets from the alert.
+3. Select **Run hunt on … clients**. The results open under **Hunt**; **Alerts** brings the list back.
+
+Right-click an alert to run any hunt at once. **Several clients** and **High** narrow the list, and the
+headings sort it. The list shows what was raised, not what is still open: closing an incident doesn't
+remove its alerts. An account named without a full sign-in name (user@company.com) can't be searched for,
+so it is left out, and the page says so.
 
 ### One query
 
@@ -364,7 +380,7 @@ goes to all of them together.
 
 A hunt is a saved set of queries that run together. When several clients raise the same alert:
 
-1. Select **Hunt**. **Same alert across clients** is already chosen. Type the alert's name, or part of
+1. Select **Hunt** and choose **Same alert across clients**. Type the alert's name, or part of
    it, and select **Run hunt on … clients** (F5, or Enter in the box).
 2. The grid shows every client against every query, the clients with hits first. Select a number to read
    its rows, or a query's name to read every client's rows in one list. The accounts, addresses, devices
@@ -372,8 +388,8 @@ A hunt is a saved set of queries that run together. When several clients raise t
 3. Select **Tick clients with hits** (**Tick hits** in a narrow window). Only those clients stay ticked.
 4. Choose the next hunt, or switch to **One query** and write your own. It runs on all of them at once.
 
-The other hunts are **Compromised account**, **IP, domain and file hash sweep** and **Suspicious inbox
-rules**. Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
+The other hunts are **Compromised account**, **Privileged role and sign-in method changes**, **IP, domain
+and file hash sweep** and **Suspicious inbox rules**. Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
 **View queries** shows what a hunt runs.
 
 **What a square says.** A red number is how many rows were found (**+** means there are more). **0** means

@@ -4,6 +4,7 @@ description: >-
   Azure, email, devices, DNS and firewall logs. Fill in any of the lists; the queries for a list left
   empty are not run.
 lookback: 7d
+alerts: [malware, malicious, phish, threat intelligence, TI map, botnet, command and control, C2, ransomware, hash, domain, URL]
 inputs:
   ips:
     label: IP addresses

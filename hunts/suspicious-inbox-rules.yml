@@ -3,6 +3,7 @@ description: >-
   Mailbox rules and forwarding that hide or send out email, a common step after an account is taken over.
   Needs no input.
 lookback: 30d
+alerts: [inbox, mailbox, forward, mail rule, email rule, BEC, business email]
 queries:
   - name: Rules that forward or redirect email
     description: Check whether the address is outside the company.

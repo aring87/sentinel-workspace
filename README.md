@@ -77,13 +77,15 @@ Nothing in the app changes a live rule directly.
   **Submit for approval**, which opens a ready-for-review pull request (a new rule is also
   added to the deploy workflows' rule dropdowns in the same commit, so the repository's
   dropdown check passes). **My submissions** follows each one to merge. Unsaved work is autosaved and offered back after a crash.
-- **Query clients:** one read-only KQL query, or a whole **hunt**, run on every client in the library or
+- **Query clients:** every client's **alerts** in one list, by title, with how many clients have each. Select
+  one and its clients are ticked; one more click runs a hunt on them with the alert's accounts and addresses
+  filled in. Or run one read-only KQL query, or a whole **hunt**, on every client in the library or
   the clients ticked, five queries at a time with progress and **Cancel**. One query's rows come back in
   one list labelled by client, with **Save CSV…**. A hunt is a saved set of queries with boxes to fill in:
   its results are a grid of clients against queries, clients with hits first, and a client that doesn't
   send the logs says **No data**, not 0. **Tick clients with hits** narrows the next query or hunt to
-  them. It comes with hunts for the same alert at several clients, a compromised account, an IP, domain
-  and file hash sweep, and suspicious inbox rules; [write your own](docs/HUNTS.md) as YAML files. One
+  them. It comes with hunts for the same alert at several clients, a compromised account, privileged role
+  and sign-in method changes, an IP, domain and file hash sweep, and suspicious inbox rules; [write your own](docs/HUNTS.md) as YAML files. One
   sign-in to the managing tenant reaches every Lighthouse-delegated client, and those the library
   doesn't have yet are listed too; a client that fails is named
   with the reason and never stops the others, and GCC High clients are listed as not queried.

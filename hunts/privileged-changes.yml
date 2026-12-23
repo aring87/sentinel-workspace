@@ -1,0 +1,114 @@
+name: Privileged role and sign-in method changes
+description: >-
+  Who was given admin roles, whose MFA or password changed, and what was done to sign-in policies, apps and
+  Azure access. Leave Accounts empty to see every change; fill it in to see only those by or to the accounts.
+lookback: 7d
+alerts: [privilege, role, admin, MFA, multi-factor, multifactor, authentication method, security info, conditional access,
+         password reset, elevat, credential added, service principal, consent, persistence]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    hint: Empty shows every change
+queries:
+  - name: Admin roles given
+    description: Permanent, eligible and activated Entra ID roles, and Global Administrators taking over Azure access.
+    techniques: [T1098.003]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Add member to role", "Add eligible member to role", "Add scoped member to role", "elevated their access")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | extend Role = extract(@'"Role\.DisplayName"[^}]*"newValue":"\\?"?([^"\\]+)', 1, Targets)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Role, Target = tostring(TargetResources[0].userPrincipalName),
+          ResultReason, Targets
+      | sort by TimeGenerated desc
+
+  - name: Roles removed and role rules changed
+    description: Removing other admins, or loosening the rules for activating a role.
+    techniques: [T1098.003, T1531]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Remove member from role", "Remove eligible member from role", "Update role setting")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, ResultReason, Targets
+      | sort by TimeGenerated desc
+
+  - name: MFA and sign-in methods changed
+    description: A method the person didn't add keeps an attacker in after a password reset.
+    techniques: [T1098.005, T1556.006]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | extend Targets = tostring(TargetResources)
+      | where OperationName has "security info" or OperationName has "Strong Authentication"
+          or (OperationName =~ "Update user" and Targets has_any ("StrongAuthenticationMethod", "StrongAuthenticationRequirement", "StrongAuthenticationUserDetails"))
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Target = tostring(TargetResources[0].userPrincipalName),
+          ResultReason, Targets
+      | sort by TimeGenerated desc
+
+  - name: Passwords reset or changed
+    description: Look for resets by someone who doesn't do them, or of an admin's password.
+    techniques: [T1098]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Reset password", "Reset user password", "Change password", "Change user password")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Target = tostring(TargetResources[0].userPrincipalName), ResultReason
+      | sort by TimeGenerated desc
+
+  - name: Sign-in policies and federation changed
+    description: Every change, whoever made it. Conditional Access, allowed sign-in methods, trusted locations and domain federation.
+    techniques: [T1556.009, T1484.002]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | where OperationName has_any ("conditional access policy", "Authentication Methods Policy", "authorization policy", "named location",
+          "Set domain authentication", "Set federation settings on domain")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Changed = tostring(TargetResources[0].displayName),
+          Targets = tostring(TargetResources)
+      | sort by TimeGenerated desc
+
+  - name: App secrets, permissions and owners
+    description: A new secret or permission on an app gives access that no password reset removes.
+    techniques: [T1098.001, T1528]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Certificates and secrets management", "Add service principal credentials",
+          "Add app role assignment to service principal", "Consent to application", "Add owner to application", "Add owner to service principal")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, App = tostring(TargetResources[0].displayName), Targets
+      | sort by TimeGenerated desc
+
+  - name: Azure access given or removed
+    description: Role assignments on subscriptions, resource groups and resources.
+    techniques: [T1098.003]
+    tables: [AzureActivity]
+    always: true
+    query: |
+      AzureActivity
+      | where OperationNameValue in~ ("Microsoft.Authorization/roleAssignments/write", "Microsoft.Authorization/roleAssignments/delete")
+      | where array_length(accounts) == 0 or Caller in~ (accounts)
+      | project TimeGenerated, OperationNameValue, ActivityStatusValue, Caller, CallerIpAddress, ResourceGroup, Properties
+      | sort by TimeGenerated desc

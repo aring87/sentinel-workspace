@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import zlib
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from ctypes import wintypes
 from pathlib import Path
 from unittest.mock import patch
@@ -298,6 +298,26 @@ def answer_with(send):
     return patch.object(log_analytics.LogAnalytics.__init__, "__defaults__", (None, None, send))
 
 
+ALERT_COLUMNS = ("Title", "Alerts", "FirstSeen", "LastSeen", "Severity", "Products", "Accounts", "Addresses", "Domains", "Hashes")
+ALERTS = (  # (title, severity, product, at every nth client)
+    ("Suspicious inbox manipulation rule", 2, "Microsoft Defender for Cloud Apps", 13), ("User added to privileged role", 3, "Azure Sentinel", 17),
+    ("Unfamiliar sign-in properties", 2, "Microsoft Entra ID Protection", 5), ("Impossible travel activity", 2, "Microsoft Defender for Cloud Apps", 9),
+    ("Malware was detected and blocked", 0, "Microsoft Defender for Endpoint", 4), ("MFA method removed for an admin account", 3, "Azure Sentinel", 58),
+    ("Password spray against several accounts", 3, "Azure Sentinel", 39), ("Email messages containing malicious URL removed after delivery", 0,
+                                                                      "Microsoft Defender for Office 365", 7), ("Rare application consent", 1, "Azure Sentinel", 31))
+
+
+def sample_alerts(index):
+    rows = []
+    for number, (title, severity, product, every) in enumerate(ALERTS):
+        if index % every != every // 2: continue
+        last = datetime.now(timezone.utc) - timedelta(minutes=7 * number + index)
+        stamp = last.strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append([title, 1 + index % 4, stamp, stamp, severity, json.dumps([product]), json.dumps([f"admin@client{index}.example"]),
+                     json.dumps(["203.0.113.77"]), None, None])
+    return rows
+
+
 class HuntSession(QuerySession):
     """117 clients. One alert fired at nine of them, some send no alerts at all, and one refuses the sign-in."""
 
@@ -309,6 +329,7 @@ class HuntSession(QuerySession):
         if index == 23: return 400, {}, QUERY_CLIENTS[4][3]
         if query.startswith("Usage"):
             return 200, {}, sample_answer(("DataType", "MB"), [["SigninLogs", 9]] + ([["SecurityAlert", 1], ["SecurityIncident", 1]] if index % 19 else []))
+        if query.startswith("let Latest"): return 200, {}, sample_answer(ALERT_COLUMNS, sample_alerts(index) if index % 19 else [])
         if index % 13 != 6: return 200, {}, sample_answer(("TimeGenerated",), [])
         count, day = 1 + index % 4, "2026-12-22T0%d:14:00Z"
         if "mv-expand" in query:
@@ -331,13 +352,19 @@ def capture_hunt(app, shot, folder):
     root, page, view = app.root, app.query_page, app.query_page.hunt
     before = app.session, app.catalog_page.snapshot, app.subscriptions_listed
     session = app.session = HuntSession(folder); app.subscriptions_listed = False
-    app.catalog_page.snapshot = hunt_library(); app.show_page("query"); page.update(); page.mode.set("hunt")
+    app.catalog_page.snapshot = hunt_library(); page.mode.set("query"); app.show_page("query"); page.update()
     def finish():
         for _ in range(1200):
             settle(root, 50)
             if not app.busy: return
         raise RuntimeError("The sample hunt didn't finish.")
     with answer_with(session.send), patch.object(log_analytics.Pace, "delay", return_value=0):
+        finish(); page.mode.set("alerts"); settle(root); finish(); shot(root, "60-alerts")
+        view_alerts = page.alerts
+        view_alerts.tree.selection_set(next(item for item, alert in view_alerts.rows.items() if alert["title"] == "User added to privileged role"))
+        settle(root); shot(root, "61-alert-chosen"); page.run(); settle(root); finish(); shot(root, "62-alert-hunt")
+        page.selected = set(page.known); page.mode.set("hunt"); view.box.current([hunt["name"] for hunt in view.hunts].index("Same alert across clients"))
+        view.pick()
         view.fields["alert"][0].set(session.ALERT); settle(root); shot(root, "56-hunt-ready")
         session.hold = threading.Event(); page.run(); settle(root, 1500); shot(root, "57-hunt-running"); session.hold.set(); finish()
     app.status.set("Ready."); app.activity_badge.set("Ready", "success"); shot(root, "58-hunt-results")
@@ -355,7 +382,7 @@ def capture_query(app, shot, folder, wide=False):
         raise RuntimeError("The sample query didn't finish.")
     session = app.session = QuerySession(folder); app.subscriptions_listed = True
     answers = answer_with(session.send); answers.start()
-    app.catalog_page.snapshot = query_library(); app.show_page("query"); page.update()
+    app.catalog_page.snapshot = query_library(); page.mode.set("query"); app.show_page("query"); page.update()
     kit.set_text(page.text, CLIENT_QUERY); page.check_kql(); settle(root)
     if not wide:
         shot(root, "50-query-ready")

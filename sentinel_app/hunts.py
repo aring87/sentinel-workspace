@@ -59,12 +59,12 @@ def _text(data, field, where, required=False):
     return value.strip()
 
 
-def _names(data, field, where, required=False):
+def _names(data, field, where, required=False, example="T1078"):
     value = data.get(field)
     if value is None and not required: return []
     if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value) or \
             required and not value:
-        raise HuntError(f"{where} needs {field}, as a list: [{'SigninLogs' if field == 'tables' else 'T1078'}].")
+        raise HuntError(f"{where} needs {field}, as a list: [{'SigninLogs' if field == 'tables' else example}].")
     return [item.strip() for item in value]
 
 
@@ -85,9 +85,9 @@ def parse(raw, path="", shipped=False):
     """The hunt in a file's bytes: dict(name, description, seconds, inputs, queries, path, shipped). Raises HuntError."""
     try: data = parse_yaml(raw)
     except CatalogError as error: raise HuntError(str(error)) from None
-    _known(data, ("name", "description", "lookback", "inputs", "queries"), "The hunt")
+    _known(data, ("name", "description", "lookback", "alerts", "inputs", "queries"), "The hunt")
     hunt = dict(name=_text(data, "name", "The hunt", True), description=_text(data, "description", "The hunt"),
-                inputs={}, queries=[], path=str(path), shipped=shipped)
+                alerts=_names(data, "alerts", "The hunt", example="inbox rule"), inputs={}, queries=[], path=str(path), shipped=shipped)
     lookback = str(data.get("lookback", "7d"))
     if lookback not in LOOKBACKS: raise HuntError("lookback must be one of " + ", ".join(LOOKBACKS) + ".")
     hunt["seconds"] = LOOKBACKS[lookback]
@@ -110,10 +110,11 @@ def parse(raw, path="", shipped=False):
         raise HuntError(f"The hunt needs queries: 1 to {MAX_QUERIES} of them.")
     for number, item in enumerate(queries, 1):
         where = f"Query {number}"
-        _known(item, ("name", "description", "techniques", "tables", "query"), where)
+        _known(item, ("name", "description", "techniques", "tables", "always", "query"), where)
         query = dict(name=_text(item, "name", where, True), description=_text(item, "description", where),
                      techniques=_names(item, "techniques", where), tables=_names(item, "tables", where, True),
-                     query=_text(item, "query", where, True))
+                     always=item.get("always", False), query=_text(item, "query", where, True))
+        if type(query["always"]) is not bool: raise HuntError(f"{where}: always must be true or false.")
         if query["name"].casefold() in {other["name"].casefold() for other in hunt["queries"]}:
             raise HuntError(f"Two queries are named {query['name']}.")
         try: fleet.prepared(query["query"], 1)
@@ -191,11 +192,12 @@ def let(key, value):
 
 def fill(hunt, typed):
     """(jobs, left out, values) for what the analyst ``typed`` in each input. A job is one of the hunt's queries with
-    its ``text`` ready to run. A query whose inputs are all empty has nothing to look for, so it is left out."""
+    its ``text`` ready to run. A query whose inputs are all empty has nothing to look for, so it is left out, unless its
+    file says it is ``always`` run."""
     values = {key: read_input(key, spec, typed.get(key, "")) for key, spec in hunt["inputs"].items()}
     jobs, left_out = [], []
     for query in hunt["queries"]:
-        if query["uses"] and not any(values[key] for key in query["uses"]): left_out.append(query); continue
+        if query["uses"] and not query["always"] and not any(values[key] for key in query["uses"]): left_out.append(query); continue
         # On the query's own first line, so the line numbers in Log Analytics' messages stay those of the file.
         lets = " ".join(let(key, values[key]) for key in query["uses"])
         jobs.append(dict(query, text=(lets + " " if lets else "") + query["query"]))

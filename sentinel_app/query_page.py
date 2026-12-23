@@ -1,6 +1,6 @@
-"""Query clients: one read-only KQL query against every client in the rule library, or the clients ticked, with
+"""Query clients: every client's alerts, to start from (alerts_page); one read-only KQL query against every client in the rule library, or the clients ticked, with
 the rows of all of them in one list (client_query does the work); or a hunt, a saved set of queries (hunt_page).
-Both share the client list, Run and Cancel."""
+All share the client list, Run and Cancel."""
 from datetime import datetime
 from pathlib import Path
 import threading
@@ -15,6 +15,7 @@ from . import query_runner
 from . import result_table
 from . import rule_tuning
 from . import ui_kit as kit
+from .alerts_page import AlertsView
 from .assignment_dialog import ClientPicker
 from .client_query import CANCELLED, FAILED, OK, RANGES, ROW_LIMITS, SKIPPED
 from .desktop_theme import COLORS, FONTS, TONES, px
@@ -72,16 +73,18 @@ class QueryPage(ClientPicker):
         # The query over its results, with the clients beside both: the list keeps its height in a short window.
         parent.columnconfigure(0, weight=1); parent.columnconfigure(1, minsize=px(CLIENTS_WIDTH))
         parent.rowconfigure(1, weight=2, uniform="query"); parent.rowconfigure(2, weight=3, uniform="query")
-        self.mode = tk.StringVar(value="query")
-        kit.Segmented(parent, self.mode, (("query", "One query"), ("hunt", "Hunt")), enabled=lambda: not app.busy,
+        self.mode = tk.StringVar(value="alerts")
+        kit.Segmented(parent, self.mode, (("alerts", "Alerts"), ("query", "One query"), ("hunt", "Hunt")), enabled=lambda: not app.busy,
                       compact=True).grid(row=0, column=0, sticky="w", pady=(0, px(8)))
         self.build_query(parent)
         self.hunt = HuntView(self, parent, data_dir)
+        self.alerts = AlertsView(self, parent)
         self.build_clients(parent)
         self.build_results(parent)
         for card, row in ((self.query_card, 1), (self.hunt.form, 1), (self.card, 2), (self.hunt.card, 2)):
             card.frame.grid(row=row, column=0, sticky="nsew", padx=(0, px(12)), pady=(0, px(12) if row == 1 else 0))
             if card is not self.hunt.form: card.frame.pack_propagate(False)  # The window decides how tall each is.
+        self.alerts.card.frame.grid(row=1, column=0, rowspan=2, sticky="nsew", padx=(0, px(12))); self.alerts.card.frame.pack_propagate(False)
         self.mode.trace_add("write", lambda *args: self.switch())
         self.show_mode()
         parent.bind("<Destroy>", self.destroyed, add="+")
@@ -147,7 +150,7 @@ class QueryPage(ClientPicker):
         self.search.trace_add("write", self.filter)
         self.run_button = ttk.Button(bar, text="Run query", command=self.run, style="Primary.TButton")
         self.run_button.pack(side="right", fill="x", expand=True)
-        kit.tooltip(self.run_button, "Run the query on the ticked clients (F5, or Shift+Enter in the query)")
+        kit.tooltip(self.run_button, "")
         self.cancel_button = ttk.Button(bar, text="Cancel", command=self.stop, style="Secondary.TButton")  # Packed while it runs.
         foot.lift(); bar.lift()
 
@@ -165,29 +168,44 @@ class QueryPage(ClientPicker):
         self.banner = kit.Banner(card.body, self.notice, tone="warning")  # Packed when there is something to say.
         self.show_table([], [])
 
-    # ------------------------------------------------------------- one query or a hunt
+    # ------------------------------------------------------------- alerts, one query or a hunt
     def hunting(self):
         return self.mode.get() == "hunt"
 
     def show_mode(self):
-        for card, mode in ((self.query_card, "query"), (self.card, "query"), (self.hunt.form, "hunt"), (self.hunt.card, "hunt")):
+        for card, mode in ((self.query_card, "query"), (self.card, "query"), (self.hunt.form, "hunt"), (self.hunt.card, "hunt"),
+                           (self.alerts.card, "alerts")):
             card.frame.grid() if mode == self.mode.get() else card.frame.grid_remove()
         self.share_height()
 
     def share_height(self):
         """The query and its results share the page; a hunt's form is only as tall as what there is to fill in."""
         page, hunting = self.query_card.frame.master, self.hunting()
+        self.run_button.tooltip_text = {"alerts": "Run the hunt on the ticked clients, with what the alert names",
+                                        "hunt": "Run the hunt on the ticked clients (F5)"}.get(
+            self.mode.get(), "Run the query on the ticked clients (F5, or Shift+Enter in the query)")
         page.rowconfigure(1, weight=0 if hunting else 2, uniform="" if hunting else "query")
         page.rowconfigure(2, weight=3, uniform="" if hunting else "query")
 
     def switch(self):
         """Each side keeps its own query, results and client statuses; the ticks are shared."""
-        self.show_mode()
-        if self.hunting(): self.hunt.load()
+        self.show_mode(); self.load_hunts()
         self.render_clients(); self.sync(); self.focus()
 
+    def load_hunts(self):
+        if self.mode.get() == "query": return
+        self.hunt.load()
+        if self.on_alerts(): self.alerts.list_hunts()
+
+    def on_alerts(self):
+        return self.mode.get() == "alerts"
+
     def focus(self):
-        self.hunt.focus() if self.hunting() else self.text.focus_set()
+        self.hunt.focus() if self.hunting() else self.alerts.focus() if self.on_alerts() else self.text.focus_set()
+
+    def refresh(self):
+        """F5: read the alerts again, or run what is on show."""
+        self.alerts.load() if self.on_alerts() else self.run()
 
     def with_rows(self):
         return {result["client"]["target"] for result in self.outcomes or () if result["rows"]}
@@ -214,7 +232,7 @@ class QueryPage(ClientPicker):
         if library.snapshot is None and not library.error.get() and not self.app.busy and not library.loading:
             self.app.root.after_idle(library.auto_load)
         self.editor.set_theme(self.app.ui_state.get("kql_theme"))  # It may have been changed in the Rule builder.
-        if self.hunting(): self.hunt.load()
+        self.load_hunts()
         self.update()
 
     def update(self):
@@ -236,8 +254,10 @@ class QueryPage(ClientPicker):
         self.render_clients(); self.sync()
 
     def look(self):
-        """Once for each sign-in: find the workspaces Lighthouse delegates, for clients the library doesn't have."""
+        """Once for each sign-in: find the workspaces Lighthouse delegates, for clients the library doesn't have. Then
+        read the alerts, if they are on show."""
         app = self.app
+        if self.looked is app.session and self.on_alerts() and not app.busy and app.current_page() == "query": self.alerts.load_once(); return
         if app.busy or self.looked is app.session or app.current_page() != "query" or app.catalog_page.loading or \
                 not app.signed_in() or getattr(app.session, "cloud", None) == GOV_CLOUD: return
         session = self.looked = app.session
@@ -277,12 +297,12 @@ class QueryPage(ClientPicker):
     def sync(self):
         if self.outcomes is not None and self.ran["session"] is not self.app.session: self.clear_results()
         idle, problem, count = not self.app.busy, self.blocker(), len(self.selected)
-        what = "Run hunt" if self.hunting() else "Run"
-        self.run_button.configure(text=f"{what} on {plural(count, 'client')}" if count and not problem else
-                                  "Run hunt" if self.hunting() else "Run query",
-                                  state="normal" if idle and not problem and count and (self.hunt.hunt or not self.hunting())
-                                  else "disabled")
-        self.hunt.sync()
+        query = self.mode.get() == "query"
+        ready = query or (self.hunt.hunt if self.hunting() else self.alerts.chosen and self.alerts.hunt())
+        self.run_button.configure(text=f"{'Run' if query else 'Run hunt'} on {plural(count, 'client')}"
+                                  if count and not problem and (ready or self.hunting()) else "Run query" if query else "Run hunt",
+                                  state="normal" if idle and not problem and count and ready else "disabled")
+        self.hunt.sync(); self.alerts.sync()
         self.app.root.after_idle(self.look)
         for box in self.boxes: box.configure(state="readonly" if idle else "disabled")
         self.save_button.configure(state="normal" if idle and self.outcomes else "disabled")
@@ -345,7 +365,10 @@ class QueryPage(ClientPicker):
         if self.hunting():
             found = self.hunt.client_status(row["target"])
             if found: return found
-        state = None if self.hunting() else self.states.get(row["target"])
+        if self.on_alerts():
+            found = self.alerts.client_status(row["target"])
+            if found: return found
+        state = self.states.get(row["target"]) if self.mode.get() == "query" else None
         if isinstance(state, str): return state, ""
         if state is not None:
             return state["label"], dict([(FAILED, "danger"), (SKIPPED, "muted"), (CANCELLED, "muted")]).get(state["status"], "")
@@ -358,7 +381,9 @@ class QueryPage(ClientPicker):
         focus = self.visible.get(self.clients.focus())
         self.clients.delete(*self.clients.get_children()); self.visible = {}
         term = self.search.get().strip().casefold()
-        for index, row in enumerate(self.roster):
+        rows = list(enumerate(self.roster))
+        if self.on_alerts(): rows.sort(key=lambda pair: self.alerts.order(pair[1]["target"]))
+        for index, row in rows:
             if term and term not in " ".join((row["target"], row["client"], row["workspace"])).casefold(): continue
             text, tag = self.status(row)
             self.visible[str(index)] = row["target"]
@@ -382,9 +407,10 @@ class QueryPage(ClientPicker):
 
     def details(self, target):
         """(heading, what to do, Azure's full answer) for a client with something to explain, or None."""
-        row, state = self.targets.get(target), None if self.hunting() else self.states.get(target)
+        row, state = self.targets.get(target), self.states.get(target) if self.mode.get() == "query" else None
         if row is None: return None
         if self.hunting() and (found := self.hunt.details(target)): return found
+        if self.on_alerts() and (found := self.alerts.details(target)): return found
         if isinstance(state, dict) and state["status"] != OK: return state["label"], state["message"], state["raw"]
         if isinstance(state, dict) and state["partial"]:
             return state["label"], "Log Analytics returned only part of the answer: " + state["partial"], ""
@@ -433,6 +459,7 @@ class QueryPage(ClientPicker):
 
     def run(self):
         if self.app.busy or self.blocker() or not self.selected: return
+        if self.on_alerts(): self.alerts.run_hunt(); return
         if self.hunting(): self.hunt.run(); return
         query = self.text.get("1.0", "end-1c")
         try:
@@ -487,6 +514,7 @@ class QueryPage(ClientPicker):
         self.cancel_button.configure(text="Cancelling…", state="disabled")
         self.app.status.set("Cancelling the queries…")
         if self.hunting(): self.hunt.progress_text(self.cancel)
+        elif self.on_alerts(): self.alerts.progress_text(self.cancel)
         else: self.results_empty.show("Cancelling…", busy=True)
 
     def destroyed(self, event):
