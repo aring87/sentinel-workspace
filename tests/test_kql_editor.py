@@ -13,6 +13,7 @@ from sentinel_app import kql_parser
 from sentinel_app import ui_kit as kit
 from sentinel_app.desktop_theme import KQL_THEME, KQL_THEMES, configure_theme
 from sentinel_app.kql_editor import KqlEditor, fix_label
+from test_kql_parser import quiet
 from test_ui_kit import contrast
 
 SLIPS = 'SignLogs\n| wher ResultType != "0" && Name contians "admin"\n| summarize Attempts = Count() by tostrng(IPAddress)'
@@ -381,7 +382,7 @@ class BuilderTests(unittest.TestCase):
 
     def test_microsofts_parser_finds_what_the_quick_check_cannot(self):
         if kql_parser.PARSER.parse("print 1", wait=True) is None: self.skipTest("The parser program can't run here.")
-        self.addCleanup(kql_parser.PARSER.stop)
+        self.addCleanup(quiet)
         page, text = self.page, self.put("SigninLogs\n| project UserId IPAddress")
         page.check_kql()
         self.assertEqual(page.kql_line.cget("text"), "Line 2, column 18: KQL expected , here.")

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from sentinel_app import desktop_app as ui
 from sentinel_app import desktop_backend as backend
 from sentinel_app.desktop_backend import Stop
+from roomy_screen import roomy_window
 from test_desktop import TENANT, SUB, WORKSPACE
 
 SUB2 = "99999999-2222-4222-8222-222222222222"
@@ -548,7 +549,7 @@ class ShellTests(unittest.TestCase):
         guide.destroy()
 
     def test_every_page_stays_in_the_sidebar_at_the_smallest_window_when_signed_in(self):
-        app = self.app; app.root.deiconify(); scale = ui.px(100) / 100
+        app = self.app; roomy_window(app.root); app.root.deiconify(); scale = ui.px(100) / 100  # CI's screen is smaller.
         def bottom_and_panel():
             app.root.update(); app.root.update()
             last = app.nav[-1]["row"]

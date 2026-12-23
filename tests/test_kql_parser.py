@@ -55,6 +55,11 @@ def fresh(text):
     return kql_parser.check(text)
 
 
+def quiet():
+    """Stop the shared parser and forget its answers: every other test expects the quick check alone."""
+    kql_parser.PARSER.stop(); kql_parser._known.cache_clear()
+
+
 def lines(report):
     return [(issue.severity, str(issue)) for issue in report.issues]
 
@@ -63,6 +68,7 @@ def lines(report):
 class ProgramTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.addClassCleanup(quiet)
         assert kql_parser.PARSER.parse("print 1", wait=True) == []
 
     def test_correct_queries_pass_clean(self):
