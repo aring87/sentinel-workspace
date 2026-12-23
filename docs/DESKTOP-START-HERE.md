@@ -342,6 +342,9 @@ headings sort it. The list shows what was raised, not what is still open: closin
 remove its alerts. An account named without a full sign-in name (user@company.com) can't be searched for,
 so it is left out, and the page says so.
 
+Beside a client, **No alerts** means a quiet time range. **Sends no alerts** means none arrived in the last
+30 days, so check that its data connectors and rules are working.
+
 ### One query
 
 1. Sign in on **Connect** with the account that reaches the clients, and load the rule library, which
@@ -357,7 +360,9 @@ so it is left out, and the page says so.
 **Which clients one sign-in reaches.** The managing tenant's account reaches every client delegated to
 it through Azure Lighthouse. The page looks up every delegated Microsoft Sentinel workspace once you are
 signed in, so a client the rule library doesn't have yet is listed too, as **Not in library**, and
-ticked. A **GCC High** client is in Azure Government, which that sign-in can't reach, so it can't be
+ticked. It goes by its Azure subscription's name; where several share one, such as "Azure subscription 1",
+the workspace's name comes first, with the start of its workspace ID if that is shared too. **Show details**
+has the full ID, and adding the client to the library gives it a proper name. A **GCC High** client is in Azure Government, which that sign-in can't reach, so it can't be
 ticked: run the query in that client's own portal (portal.azure.us). Signed in to a single client's
 tenant, only that client answers and the others say **No access**.
 
@@ -394,7 +399,7 @@ and file hash sweep** and **Suspicious inbox rules**. Paste lists of addresses, 
 
 **What a square says.** A red number is how many rows were found (**+** means there are more). **0** means
 nothing was found and the client does send the logs. **No data** means the client sent nothing to those
-tables, so it can't be called clear, and **0, not sure** means some of the logs were missing. Point at a
+tables in the time range (for alerts and incidents, in the last 30 days), so it can't be called clear, and **0, not sure** means some of the logs were missing. Point at a
 square for the reason. **Hits** and **Not sure** above the grid show only those clients.
 
 Log Analytics allows one person about 200 queries every 30 seconds, so four queries on a hundred clients

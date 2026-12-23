@@ -31,7 +31,9 @@ TYPES = ("text", "user", "ip", "domain", "hash")  # Each also as a list: ip_list
 MAX_VALUES = 1000    # In one list.
 MAX_QUERIES = 50     # In one hunt.
 MAX_TABLES = 5000    # Rows of the Usage check: more tables than any workspace has.
-USAGE = f"Usage\n| summarize MB = sum(Quantity) by DataType\n| take {MAX_TABLES}"
+# Logs such as sign-ins arrive all day, so none in the time range means that the client isn't sending them. These tables
+# get a row only when something is raised: a quiet day is an answer, and only a long silence says nothing is connected.
+QUIET_TABLES, QUIET_DAYS = ("SecurityAlert", "SecurityIncident"), 30
 
 # What one query came to at one client. HITS to NO_DATA are answers; the rest are fleet's own reasons for none.
 HITS, CLEAN, UNSURE, NO_DATA = "hits", "clean", "unsure", "no data"
@@ -208,10 +210,22 @@ def fill(hunt, typed):
 
 
 # ---------------------------------------------------------------- running
+def usage_query(seconds):
+    quiet = ", ".join(f'"{table}"' for table in QUIET_TABLES)
+    return (f"Usage\n| where TimeGenerated >= ago({seconds}s) or DataType in ({quiet})\n"
+            f"| summarize MB = sum(Quantity) by DataType\n| take {MAX_TABLES}")
+
+
+def silence(tables):
+    """How long ``tables`` have sent nothing, for a message: all of them quiet ones, or not."""
+    return f"in the last {QUIET_DAYS} days" if set(tables) <= set(QUIET_TABLES) else "in the time range"
+
+
 def tables_with_data(logs, client, seconds):
-    """The tables that received data at ``client`` in the time range, in small letters. Usage is written by the hour,
-    so at least a day is read."""
-    answer = logs.query(client["workspace_id"], USAGE, fleet.iso_duration(max(seconds, DAY)))
+    """The tables that received data at ``client`` in the time range, or for QUIET_TABLES in the last QUIET_DAYS, in
+    small letters. Usage is written by the hour, so at least a day is read."""
+    recent = max(int(seconds), DAY)
+    answer = logs.query(client["workspace_id"], usage_query(recent), fleet.iso_duration(max(recent, QUIET_DAYS * DAY)))
     if answer is None: return set()
     columns, rows, _, partial = read_result(answer, MAX_TABLES)
     require("DataType" in columns and not partial, "Log Analytics returned only part of the Usage table.")
@@ -241,11 +255,11 @@ def judge(job, result, present):
     named = " or ".join(empty)
     if empty and not others:
         return dict(result, status=fleet.OK, kind=NO_DATA, label="No data in " + named, message=(
-            f"This client sent nothing to {named} in the time range, so the query can't tell whether it is affected. "
+            f"This client sent nothing to {named} {silence(empty)}, so the query can't tell whether it is affected. "
             "Check the client's data connectors."))
     if empty:
         return dict(result, kind=UNSURE, label=f"No rows, but no data in {named}", message=(
-            f"Nothing was found in {' or '.join(others)}, but this client sent nothing to {named} in the time range."))
+            f"Nothing was found in {' or '.join(others)}, but this client sent nothing to {named} {silence(empty)}."))
     if present is None:
         return dict(result, kind=UNSURE, label="No rows, data not checked", message=(
             "Nothing was found, but the app couldn't read which tables this client sends data to."))

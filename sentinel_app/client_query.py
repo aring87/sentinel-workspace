@@ -10,6 +10,7 @@ import json
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from .audit_evidence import csv_value
@@ -79,17 +80,29 @@ def roster(snapshot, subscriptions=None):
 
 def delegated(found, rows):
     """Rows, as roster's, for the Sentinel workspaces the sign-in reaches (rule_tuning.find_clients) that none of
-    ``rows`` names: clients delegated through Lighthouse that the library doesn't have yet."""
-    known, names, extra = {row["workspace_id"].lower() for row in rows}, {row["target"].casefold() for row in rows}, []
+    ``rows`` names: clients delegated through Lighthouse that the library doesn't have yet.
+
+    Ticks and answers are kept by target, so no two may share one. Many tenants keep Azure's own "Azure subscription 1":
+    those are told apart by workspace, then by workspace ID, ahead of the shared name so that a narrow list shows it."""
+    known, taken, extra = {row["workspace_id"].lower() for row in rows}, {row["target"].casefold() for row in rows}, []
+    found = [client for client in found if client["sentinel"] and client["workspace_id"].lower() not in known]
+    ways = (lambda client: client["name"], lambda client: f"{client['workspace']} / {client['name']}",
+            lambda client: f"{client['workspace']} {client['workspace_id'][:8]} / {client['name']}",
+            lambda client: f"{client['workspace']} {client['workspace_id']} / {client['name']}")
+    names, unnamed = {}, found
+    for way in ways:
+        count = Counter(way(client).casefold() for client in unnamed)
+        single = [client for client in unnamed if count[way(client).casefold()] == 1 and way(client).casefold() not in taken]
+        names.update((client["workspace_id"], way(client)) for client in single)
+        taken |= {way(client).casefold() for client in single}
+        unnamed = [client for client in unnamed if client["workspace_id"] not in names]
     for client in found:
-        if not client["sentinel"] or client["workspace_id"].lower() in known: continue
-        name = client["name"]
-        if name.casefold() in names: name += " / " + client["workspace"]  # Two workspaces in one subscription.
-        names.add(name.casefold())
-        extra.append(dict(target=name, client=client["subscription"], workspace=client["workspace"], enabled=True, blocked="",
+        extra.append(dict(target=names[client["workspace_id"]], client=client["subscription"], workspace=client["workspace"], enabled=True, blocked="",
                           workspace_id=client["workspace_id"], note="Not in library", why=(
                               "Your sign-in reaches this Sentinel workspace, but no client file in the rule library names it. "
-                              "It is queried like the others.")))
+                              "It is queried like the others.\n\n"
+                              f"Subscription: {client['subscription']}\nWorkspace: {client['workspace']}\n"
+                              f"Workspace ID: {client['workspace_id']}")))
     return extra
 
 
@@ -168,6 +181,8 @@ def query_client(logs, client, text, seconds, limit):
 def split(clients):
     """(outcomes, clients to query): an outcome by target for each client that isn't queried, being blocked or sharing
     its workspace with one before it, and the others in order."""
+    require(len({client["target"] for client in clients}) == len(clients),  # One's answer would replace the other's.
+            "Two clients in the list have the same name, so their results can't be told apart. Nothing was queried.")
     results, asked = {}, {}
     for client in clients:
         if client["blocked"]:

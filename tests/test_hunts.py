@@ -168,7 +168,7 @@ class RunTests(Offline):
         self.assertEqual(self.kinds(found, 0), dict(a="clean", b="hits", c="clean"))
         self.assertEqual((self.azure.asked("SecurityAlert"), self.azure.asked("SigninLogs")), (list("abc"), list("abc")))
         self.assertEqual([call[0] for call in self.azure.calls], ["cloud", "account"])
-        self.assertEqual({payload["timespan"] for *_, payload in self.azure.queries}, {"P7D"})
+        self.assertEqual({(read == "Usage", payload["timespan"]) for _, read, payload in self.azure.queries}, {(False, "P7D"), (True, "P30D")})
 
     def test_finding_nothing_is_clean_only_where_the_data_is_sent(self):
         found = self.hunt(sends=dict(a=["SigninLogs"], b=[], c=Stop(DENIED)))
@@ -176,6 +176,13 @@ class RunTests(Offline):
         self.assertEqual(self.kinds(found, 1), dict(a="unsure", b="no data", c="unsure"))
         self.assertIn("no data in AuditLogs", found[1, "a"]["label"]); self.assertIn("not checked", found[1, "c"]["label"])
         self.assertEqual(self.azure.asked("Usage"), list("abc"))  # Once for each, whatever the number of queries.
+
+    def test_alerts_are_looked_for_over_a_month_before_a_client_is_said_to_send_none(self):
+        found = self.hunt(sends=dict(a=[]))
+        self.assertIn("in the last 30 days", found[0, "a"]["message"]); self.assertIn("in the time range", found[1, "a"]["message"])
+        text = next(payload["query"] for _, read, payload in self.azure.queries if read == "Usage")
+        self.assertIn('TimeGenerated >= ago(604800s) or DataType in ("SecurityAlert", "SecurityIncident")', text)
+        self.assertEqual([str(issue) for issue in kql_parser.check(text).issues], [])
 
     def test_a_table_the_workspace_lacks_is_missing_data_but_a_misspelt_column_is_a_failure(self):
         found = self.hunt("ab", {("a", "SecurityAlert"): no_table("SecurityAlert"), ("b", "SecurityAlert"): no_table("Entitees")},
