@@ -241,7 +241,7 @@ class QueryPage(ClientPicker):
         app, snapshot = self.app, self.app.catalog_page.snapshot
         listed = [row["id"] for row in app.subscriptions] if app.session is not None and app.subscriptions_listed else None
         if self.looked is not app.session: self.found, self.looked, self.unsure = [], None, False
-        self.roster = fleet.roster(snapshot, listed)
+        self.roster = [dict(row, raw=fleet.placed(row["raw"], self.found)) for row in fleet.roster(snapshot, listed)]
         if not app.catalog_page.loading:  # Until it is read, every client would look like one it doesn't have.
             self.roster = sorted(self.roster + fleet.delegated(self.found, self.roster), key=lambda row: row["target"].casefold())
         self.targets = {row["target"]: row for row in self.roster}
@@ -258,7 +258,8 @@ class QueryPage(ClientPicker):
         read the alerts, if they are on show."""
         app = self.app
         if self.looked is app.session and self.on_alerts() and not app.busy and app.current_page() == "query": self.alerts.load_once(); return
-        if app.busy or self.looked is app.session or app.current_page() != "query" or app.catalog_page.loading or \
+        here = app.current_page()
+        if app.busy or self.looked is app.session or here not in ("query", "audit") or app.catalog_page.loading or \
                 not app.signed_in() or getattr(app.session, "cloud", None) == GOV_CLOUD: return
         session = self.looked = app.session
         subscriptions, snapshot = list(app.subscriptions), app.catalog_page.snapshot
@@ -270,8 +271,8 @@ class QueryPage(ClientPicker):
         def done(found):
             if app.session is not session: return
             self.found, self.unsure = found or [], found is None
-            self.update()
-        app.work("Finding every client your sign-in reaches…", task, done, page="query")
+            self.update(); app.audit_page.update()  # Audit offers the same clients.
+        app.work("Finding every client your sign-in reaches…", task, done, page=here)
 
     def blocker(self):
         """Why no query can run yet, as (message, action, busy), or None."""

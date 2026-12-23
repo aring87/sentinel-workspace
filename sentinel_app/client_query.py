@@ -52,7 +52,7 @@ ADVICE = {
 # ---------------------------------------------------------------- clients
 def roster(snapshot, subscriptions=None):
     """One row per library target, by name: dict(target, client, workspace, workspace_id, enabled, blocked, why,
-    note). ``blocked`` is the few words saying why the client can't be queried ('' when it can) and ``why``
+    note, raw). ``raw`` is the target file, which says where the workspace is. ``blocked`` is the few words saying why the client can't be queried ('' when it can) and ``why``
     what to do about it; ``note`` warns about one that may fail. ``subscriptions`` are the IDs the sign-in
     lists, or None when that isn't known: a client outside them is still tried, as the list can be behind."""
     seen = None if subscriptions is None else {str(item).lower() for item in subscriptions}
@@ -60,7 +60,8 @@ def roster(snapshot, subscriptions=None):
     for client in (snapshot or {}).get("clients", []):
         azure = (client.get("raw") or {}).get("azure") or {}
         row = dict(target=client["target"], client=client.get("name") or "", enabled=client.get("state") == "Enabled",
-                   workspace=str(azure.get("workspace_name") or ""), workspace_id="", blocked="", why="", note="")
+                   workspace=str(azure.get("workspace_name") or ""), workspace_id="", blocked="", why="", note="",
+                   raw=client.get("raw") or {})
         cloud = azure.get("cloud") or PUBLIC_CLOUD
         try: row["workspace_id"] = guid(azure.get("workspace_id"), "workspace ID")
         except Stop: pass
@@ -76,6 +77,18 @@ def roster(snapshot, subscriptions=None):
             row["note"] = "May lack access"  # Its subscription isn't visible to this sign-in.
         rows.append(row)
     return sorted(rows, key=lambda row: row["target"].casefold())
+
+
+PLACE = ("tenant_id", "subscription_id", "resource_group", "workspace_name")
+
+
+def placed(raw, found):
+    """A target file ``raw`` with what it leaves out about where its workspace is, from ``found`` (rule_tuning.find_clients)."""
+    azure = raw.get("azure") if isinstance(raw.get("azure"), dict) else {}
+    match = next((client for client in found if client["workspace_id"].lower() == str(azure.get("workspace_id") or "").lower()), None)
+    if match is None: return raw
+    known = {key: match.get("workspace" if key == "workspace_name" else key) or "" for key in PLACE}
+    return dict(raw, azure=dict(azure, **{key: value for key, value in known.items() if value and not azure.get(key)}))
 
 
 def delegated(found, rows):
@@ -98,7 +111,7 @@ def delegated(found, rows):
         unnamed = [client for client in unnamed if client["workspace_id"] not in names]
     for client in found:
         extra.append(dict(target=names[client["workspace_id"]], client=client["subscription"], workspace=client["workspace"], enabled=True, blocked="",
-                          workspace_id=client["workspace_id"], note="Not in library", why=(
+                          workspace_id=client["workspace_id"], raw=placed(dict(azure=dict(workspace_id=client["workspace_id"])), [client]), note="Not in library", why=(
                               "Your sign-in reaches this Sentinel workspace, but no client file in the rule library names it. "
                               "It is queried like the others.\n\n"
                               f"Subscription: {client['subscription']}\nWorkspace: {client['workspace']}\n"

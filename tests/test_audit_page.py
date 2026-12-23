@@ -2,12 +2,15 @@
 import csv
 import json
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from sentinel_app import audit_page, desktop_app as ui, desktop_backend as backend, log_sources
+from sentinel_app import audit_page, desktop_app as ui, desktop_backend as backend, log_sources, rule_tuning
+from sentinel_app.fleet_drift import workspace_of
 from sentinel_app.desktop_backend import Stop
 from sentinel_app.query_runner import QueryFailed
 from test_query_runner import DENIED, FakeSession
@@ -74,8 +77,8 @@ class LogSourcesTests(unittest.TestCase):
         path = Path(self.temp.name) / "sources.csv"
         log_sources.write_csv(path, result)
         lines = list(csv.reader(path.open(encoding="utf-8")))
-        self.assertEqual(lines[0], ["Client target", "Client", "Table", "Last data (UTC)", "MB in the last 7 days"])
-        self.assertEqual(lines[1], ["acme-primary", "acme", "SecurityEvent", "2026-12-01T17:00:00Z", "480.25"])
+        self.assertEqual(lines[0], ["Client target", "Client", "Table", "Last data (UTC)", "MB in the last 7 days", "Connectors"])
+        self.assertEqual(lines[1], ["acme-primary", "acme", "SecurityEvent", "2026-12-01T17:00:00Z", "480.25", ""])
         self.assertEqual(len(lines), 4)
 
 
@@ -110,7 +113,7 @@ class AuditPageTests(unittest.TestCase):
     def run_audit(self, result=None):
         result = result or dict(log_sources.parse([c["name"] for c in COLUMNS], [[str(v) if v is not None else "" for v in row]
                                                                                 for row in ROWS]),
-                                target="acme-primary", client="acme", workspace="law-acme", partial=None)
+                                target="acme-primary", client="acme", workspace="law-acme", partial=None, connectors=[], connectors_problem="")
         with patch.object(audit_page, "read_sources", return_value=result) as read, \
              patch.object(self.app, "work", side_effect=lambda title, task, done, **kw: done(task())):
             self.page.run()
@@ -155,8 +158,53 @@ class AuditPageTests(unittest.TestCase):
         self.assertIn("Load the rule library", self.page.empty.text.get())
         self.open(signed_in=False)
         self.assertIn("Sign in on Connect", self.page.empty.text.get())
-        self.page.client.set("acme-primary"); self.page.client_chosen()
+        self.app.session = object(); self.page.update()
+        self.app.session = None; self.page.client.set("acme-primary"); self.page.client_chosen()
         self.assertEqual(str(self.page.run_button.cget("state")), "disabled")
+
+    def test_clients_reached_through_lighthouse_can_be_audited_without_a_library(self):
+        found = [dict(name="Azure subscription 1", subscription="Azure subscription 1", workspace="law-" + name, sentinel=True,
+                      workspace_id=f"{name * 8}-0000-4000-8000-000000000000", subscription_id="sub-" + name, resource_group="rg", tenant_id="t")
+                 for name in "ab"]
+        session = SimpleNamespace(signed_in=True, account={"user": {"name": "ann@example.com"}}, cloud="AzureCloud",
+                                  refresh_subscriptions=lambda: [dict(id="sub-a", name="A")])
+        with patch.object(rule_tuning, "find_clients", return_value=found) as find:
+            self.app.session = session; self.app.show_page("audit")
+            for _ in range(500):
+                self.root.update(); time.sleep(0.01)
+                if self.page.targets and not self.app.busy: break
+            self.app.show_page("connect"); self.app.show_page("audit"); self.root.update()
+        self.assertEqual(find.call_count, 1)  # Once for each sign-in, whichever page asks.
+        names = ["law-a / Azure subscription 1", "law-b / Azure subscription 1"]
+        self.assertEqual(list(self.page.client_box.cget("values")), names)
+        self.page.client.set(names[1]); self.page.client_chosen()
+        self.assertEqual(str(self.page.run_button.cget("state")), "normal")
+        target = self.run_audit().call_args.args[1]
+        self.assertEqual(target["raw"]["azure"]["workspace_id"], found[1]["workspace_id"])
+        self.assertTrue(workspace_of(target)["resource_id"].endswith("/subscriptions/sub-b/resourceGroups/rg/providers/Microsoft."
+                                                                    "OperationalInsights/workspaces/law-b"))
+
+    def test_connectors_are_a_list_of_their_own_and_are_saved_from_it(self):
+        self.open(); self.page.client.set("acme-primary"); self.page.client_chosen()
+        row = lambda name, status, **found: dict(dict(name=name, publisher="Microsoft", status=status, last="", receiving=[], silent=[], unsure=[], tables=[]), **found)
+        tables = [dict(name="SigninLogs", last_seen="2026-12-01T16:00:00Z", mb=12.5, connectors=["Microsoft Entra ID"])]
+        result = dict(tables=tables, windows=0, linux=0, not_sending=0, target="acme-primary", client="acme", workspace="law-acme", partial=None,
+                      connectors=[row("Microsoft Entra ID", "Receiving data", last="2026-12-01T16:00:00Z", receiving=["SigninLogs"], silent=["AuditLogs"]),
+                                  row("Okta", "No data", silent=["Okta_CL"])], connectors_problem="")
+        self.run_audit(result)
+        self.assertEqual(self.rows()[0][3], "Microsoft Entra ID")
+        self.assertIn("1 of 2 connectors receiving data", self.page.summary.get())
+        self.page.view.set("connectors")
+        self.assertEqual([values[:2] for values in self.rows()], [("Microsoft Entra ID", "Receiving data"), ("Okta", "No data")])
+        self.assertEqual(self.rows()[0][3:], ("SigninLogs", "AuditLogs"))
+        self.page.search.set("okta"); self.page.render_soon.flush(); self.assertEqual(len(self.rows()), 1)
+        path = Path(self.temp.name) / "out.csv"
+        with patch.object(audit_page.filedialog, "asksaveasfilename", return_value=str(path)): self.page.save()
+        saved = list(csv.reader(path.open(encoding="utf-8")))
+        self.assertEqual([line[2:5] for line in saved[1:]], [["Microsoft Entra ID", "Microsoft", "Receiving data"], ["Okta", "Microsoft", "No data"]])
+        self.page.search.set(""); self.run_audit(dict(result, connectors=[], connectors_problem="No access."))
+        self.assertIn("No access.", self.page.empty.text.get()); self.assertIn("connectors couldn't be read", self.page.summary.get())
+        self.page.view.set("tables"); self.assertEqual(len(self.rows()), 1)  # They are worth having without the connectors.
 
 
 if __name__ == "__main__":

@@ -306,19 +306,29 @@ GitHub** opens its pull request.
 
 ## Audit
 
-**Audit** runs read-only checks of one client's workspace. Choose a **Client** (the rule library's
-enabled clients, so load the library first) and an **Audit**, then select **Run audit** (F5). The
-audit reads the workspace named in the client's target file with your current sign-in, through
-Lighthouse, so you don't connect to the client first, and nothing in the workspace changes. More
-audits will join the **Audit** list.
+**Audit** runs read-only checks of one client's workspace. Sign in on **Connect**, choose a
+**Client** and an **Audit**, then select **Run audit** (F5). The list has the rule library's enabled clients
+and every other client your sign-in reaches through Lighthouse, so it works without a rule library too. You
+don't connect to the client first, and nothing in the workspace changes. More audits will join the **Audit** list.
 
 **Log sources** lists every table that received data in the last 7 days, largest first, with
 when data last arrived (to the hour, from the workspace's Usage table) and how many MB came in.
 The line above the list counts the Windows and Linux machines online on the Azure Monitor Agent
 in the last hour, and how many of the Windows ones sent no Windows Security Events in 2 days:
-the machines **Silent Security Events - Agent Online** would alert on. Search the list by table
-name (Ctrl+F), sort it by any column, and **Save CSV…** saves it. Choosing another client or
-audit clears the list until you run it for that one.
+the machines **Silent Security Events - Agent Online** would alert on. **Connector** names the data connectors that bring a table.
+
+**Connectors**, beside **Tables**, lists every data connector installed or set up in the workspace:
+
+| Status | Meaning |
+| --- | --- |
+| **Receiving data** | At least one of its data types arrived in the last 7 days. **No data in 7 days** names those that didn't. |
+| **No data** | It is installed, but nothing it brings arrived in 7 days: it may never have been connected, or have stopped. |
+| **Not sure** | Its data couldn't be checked, or it doesn't say what it brings. |
+| **Set up** | It is connected, but Sentinel keeps no way to check its data. Look for its table under **Tables**. |
+
+Logs sent straight to the workspace, without a connector, show under **Tables** with no connector. Search either
+list (Ctrl+F), sort it by any column, and **Save CSV…** saves the one on show. Choosing another client or
+audit clears both until you run it for that one.
 
 ## Query clients
 
@@ -337,7 +347,13 @@ first. It reads them once after you sign in; **Refresh** (F5) reads them again.
    addresses, domains or file hashes the hunt gets from the alert.
 3. Select **Run hunt on … clients**. The results open under **Hunt**; **Alerts** brings the list back.
 
-Right-click an alert to run any hunt at once. **Several clients** and **High** narrow the list, and the
+Right-click an alert to run any hunt at once, or choose **Edit rule** to open the rule that raised it in the **Rule
+builder**. A rule in the rule library opens as an edit of its file. One only the client has is read from there and opens
+as a new library rule; when clients have a copy each, tick only the client whose copy you want. Nothing changes at any
+client until the rule is approved and deployed. **Edit rule** is off for alerts from Defender and other products, which
+no Sentinel rule raised.
+
+**Several clients** and **High** narrow the list, and the
 headings sort it. The list shows what was raised, not what is still open: closing an incident doesn't
 remove its alerts. An account named without a full sign-in name (user@company.com) can't be searched for,
 so it is left out, and the page says so.
@@ -394,10 +410,11 @@ A hunt is a saved set of queries that run together. When several clients raise t
 4. Choose the next hunt, or switch to **One query** and write your own. It runs on all of them at once.
 
 The other hunts are **Compromised account**, **Privileged role and sign-in method changes**, **New user
-assigned to privileged role**, **Authentication methods changed for privileged account**, **Password spray**, **Unfamiliar
-sign-in properties**, **IP, domain and file hash sweep** and **Suspicious inbox rules**. Playbooks say how to judge the results
-and what to do next: one for
-[a new admin role](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md), and one for
+assigned to privileged role**, **Malicious URL click**, **Authentication methods changed for privileged account**,
+**Password spray**, **Unfamiliar sign-in properties**, **IP, domain and file hash sweep** and **Suspicious inbox rules**.
+Playbooks say how to judge the results and what to do next, for
+[a new admin role](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md),
+[a malicious URL click](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-MALICIOUS-URL-CLICK.md), and
 [sign-in methods, password sprays and unfamiliar sign-ins](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-SIGN-IN-ALERTS.md).
 Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
 **View queries** shows what a hunt runs.

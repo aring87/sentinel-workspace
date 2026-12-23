@@ -1,23 +1,32 @@
-"""Audit: read-only checks of one client's workspace, the client chosen from the rule library's enabled targets.
+"""Audit: read-only checks of one client's workspace: one of the rule library's enabled targets, or a workspace the
+sign-in reaches through Lighthouse that the library doesn't have (Query clients finds those for both pages).
 
 Each audit reads with the current sign-in (Lighthouse reaches every delegated workspace from the managing tenant)
-and changes nothing. Log sources is the first: the tables receiving data, with the agents online. A new audit
+and changes nothing. Log sources is the first: the tables receiving data and the data connectors, with the agents online. A new audit
 adds its name and description to AUDITS, and its reader and table to run() and render()."""
 from datetime import datetime
 from pathlib import Path
+import re
 import tkinter as tk
 from tkinter import filedialog, ttk
 
 from . import ui_kit as kit
 from .catalog_page import plural
+from .client_query import placed
 from .desktop_theme import px
-from .log_sources import DAYS, read_sources, write_csv
+from . import connectors
+from .log_sources import DAYS, read_sources, write_connectors_csv, write_csv
 from .rules_page import friendly_stamp, link_search
 
 SUBTITLE = "Read-only checks of one client's workspace, with your current sign-in. Nothing in the workspace changes."
-AUDITS = {"Log sources": ("log_sources", f"The tables that received data in the last {DAYS} days, largest first, "
-                                         "and the machines online on the Azure Monitor Agent.")}
-COLUMNS = (("table", "Table", 280, True), ("last", "Last data", 170, False), ("mb", f"MB in {DAYS} days", 120, False))
+AUDITS = {"Log sources": ("log_sources", f"The tables that received data in the last {DAYS} days, every data connector and "
+                                         "whether its data arrives, and the machines online on the Azure Monitor Agent.")}
+COLUMNS = (("table", "Table", 260, True), ("last", "Last data", 170, False), ("mb", f"MB in {DAYS} days", 110, False),
+           ("connectors", "Connector", 240, True))
+CONNECTOR_COLUMNS = (("name", "Connector", 280, True), ("status", "Status", 130, False), ("last", "Last data", 150, False),
+                     ("receiving", "Receiving", 200, True), ("silent", f"No data in {DAYS} days", 200, True))
+TONES = {connectors.RECEIVING: "success", connectors.SILENT: "warning", connectors.UNSURE: "neutral", connectors.SET_UP: "info"}
+VIEWS = (("tables", "Tables"), ("connectors", "Connectors"))
 
 
 def megabytes(value):
@@ -31,6 +40,13 @@ def agents_text(result):
         windows += (f" ({result['not_sending']} not sending Security Events)" if result["not_sending"]
                     else " (all sending Security Events)")
     return windows + f"  ·  Linux agents online: {result['linux']}"
+
+
+class Shown:
+    """The list on show, whichever it is, for the search box."""
+
+    def __init__(self, page): self._page = page
+    def __getattr__(self, name): return getattr(self._page.tree, name)
 
 
 class AuditPage:
@@ -47,7 +63,7 @@ class AuditPage:
         kit.tooltip(self.run_button, "Read the chosen client's workspace now (F5)")
         self.save_button = ttk.Button(card.actions, text="Save CSV…", command=self.save, style="Secondary.TButton")
         self.save_button.pack(side="right", padx=(0, px(8)))
-        kit.tooltip(self.save_button, "Save this audit's table list as a CSV file")
+        kit.tooltip(self.save_button, "Save the list on show as a CSV file")
         body = card.body
         picker = ttk.Frame(body, style="Card.TFrame"); picker.pack(fill="x", pady=(0, px(10)))
         ttk.Label(picker, text="Client", style="Card.TLabel").pack(side="left", padx=(0, px(8)))
@@ -55,8 +71,8 @@ class AuditPage:
         self.client_box = ttk.Combobox(picker, textvariable=self.client, values=[], state="readonly", width=48)
         self.client_box.pack(side="left")
         self.client_box.bind("<<ComboboxSelected>>", lambda event: self.client_chosen())
-        kit.tooltip(self.client_box, "The rule library's enabled clients. The audit reads the workspace named in the "
-                                     "client's target file.")
+        kit.tooltip(self.client_box, "The rule library's enabled clients, and the other clients your sign-in reaches "
+                                     "through Lighthouse.")
         ttk.Label(picker, text="Audit", style="Card.TLabel").pack(side="left", padx=(px(20), px(8)))
         self.audit = tk.StringVar(value=next(iter(AUDITS)))
         self.audit_box = ttk.Combobox(picker, textvariable=self.audit, values=list(AUDITS), state="readonly", width=24)
@@ -68,15 +84,23 @@ class AuditPage:
         self.agents = tk.StringVar()
         self.agents_label = ttk.Label(body, textvariable=self.agents, style="Strong.TLabel")
         self.agents_label.pack(anchor="w", pady=(0, px(10)))
+        find = ttk.Frame(body, style="Card.TFrame"); find.pack(fill="x", pady=(0, px(10)))
+        self.view = tk.StringVar(value="tables")
+        self.views = kit.Segmented(find, self.view, VIEWS, enabled=lambda: self.shown() is not None)
+        self.views.pack(side="left", padx=(0, px(10)))
         self.search = tk.StringVar()
-        self.search_entry = ttk.Entry(body, textvariable=self.search)
-        self.search_entry.pack(fill="x", pady=(0, px(10)))
+        self.search_entry = ttk.Entry(find, textvariable=self.search)
+        self.search_entry.pack(side="left", fill="x", expand=True)
         app.inputs.append(self.search_entry)  # Searching stays possible while a task runs.
-        kit.placeholder(self.search_entry, self.search, "Search tables  (Ctrl+F)", search=True)
-        self.table_frame, self.tree, self.empty = kit.table(body, COLUMNS, height=12, sort=True)
+        kit.placeholder(self.search_entry, self.search, "Search tables and connectors  (Ctrl+F)", search=True)
+        # view -> (frame, tree, empty state). The one on show is self.tree and self.empty.
+        self.tables = dict(tables=kit.table(body, COLUMNS, height=12, sort=True),
+                           connectors=kit.table(body, CONNECTOR_COLUMNS, height=12, sort=True, marker=True, icon="activity"))
+        self.table_frame, self.tree, self.empty = self.tables["tables"]
         self.table_frame.pack(fill="both", expand=True)
-        self.render_soon = kit.debounce(self.tree, 150, self.render)
-        link_search(self.search_entry, self.tree, self.render_soon)
+        self.render_soon = kit.debounce(card.frame, 150, self.render)
+        link_search(self.search_entry, Shown(self), self.render_soon)
+        self.view.trace_add("write", lambda *args: self.show_view())
         self.search.trace_add("write", self.render_soon)
         self.update()
 
@@ -89,13 +113,28 @@ class AuditPage:
         library = self.app.catalog_page
         if library.snapshot is None and not library.error.get() and not self.app.busy and not library.loading:
             self.app.root.after_idle(library.auto_load)
+        page = self.app.query_page
+        if page.unsure: page.looked = None  # Opening the page again tries again.
+        page.update()  # It looks for the clients the library doesn't have, once for each sign-in.
         self.update()
+
+    def show_view(self):
+        self.table_frame.pack_forget()
+        self.table_frame, self.tree, self.empty = self.tables[self.view.get()]
+        self.table_frame.pack(fill="both", expand=True); self.render()
+
+    def reached(self):
+        """The clients Query clients found beside the library's, in the shape of a library client."""
+        rows = self.app.queries.roster if self.app.queries else []
+        return [dict(target=row["target"], name=row["client"], raw=row["raw"]) for row in rows if row["note"] == "Not in library"]
 
     def update(self):
         """The rule library or the sign-in changed: list the clients again and redraw."""
         snapshot = self.app.catalog_page.snapshot
         clients = [client for client in (snapshot or {}).get("clients", []) if client.get("state") == "Enabled"]
-        self.targets = {client["target"]: client for client in clients}
+        found = self.app.queries.found if self.app.queries else []
+        clients = [dict(client, raw=placed(client.get("raw") or {}, found)) for client in clients]
+        self.targets = {client["target"]: client for client in clients + self.reached()}
         names = sorted(self.targets, key=str.casefold)
         if list(self.client_box.cget("values")) != names: self.client_box.configure(values=names)
         if self.client.get() not in self.targets: self.client.set("")
@@ -113,14 +152,18 @@ class AuditPage:
     def blocker(self):
         """Why no audit can run yet, as (message, action, busy), or None."""
         app, library = self.app, self.app.catalog_page
+        if self.targets and app.session is not None: return None
         if library.loading: return ("Reading the rule library…", None, True)
+        if app.busy and app.signed_in(): return ("Finding the clients your sign-in reaches…", None, True)
         if library.snapshot is None:
             if library.error.get():
                 return ("The rule library couldn't be read. Open the Rule library to see why.",
                         ("Open Rule library", lambda: (app.show_page("rules"), app.rule_view.set("repository"))), False)
             text, action = library.empty_state()
-            return ("Load the rule library to choose one of its clients. " + text, action, False)
-        if not self.targets: return ("The rule library has no enabled clients.", None, False)
+            if not app.signed_in(): text, action = "", ("Go to Connect", lambda: app.show_page("connect"))
+            return (("Load the rule library to choose one of its clients, or sign in on Connect to choose any client you reach. " + text).strip(),
+                    action, False)
+        if not self.targets: return ("The rule library has no enabled clients, and your sign-in reaches no other.", None, False)
         if app.session is None:
             return ("Sign in on Connect, with the account that reaches the clients, to run an audit.",
                     ("Go to Connect", lambda: app.show_page("connect")), False)
@@ -151,6 +194,8 @@ class AuditPage:
         self.render_soon.cancel()
         self.tree.delete(*self.tree.get_children())
         result, problem = self.shown(), self.blocker()
+        for value, label in VIEWS: self.views.set_label(value, f"{label} ({len(result[value])})" if result else label)
+        self.views.render()
         self.agents.set(agents_text(result) if result else "")
         if not result:
             self.summary.set(SUBTITLE)
@@ -161,29 +206,40 @@ class AuditPage:
             else:
                 self.empty.show(f"Select Run audit to read {self.client.get()}'s workspace.", ("Run audit", self.run))
             self.sync(); return
-        needle = self.search.get().strip().casefold()
-        for index, table in enumerate(result["tables"]):
-            if needle and needle not in table["name"].casefold(): continue
-            self.tree.insert("", "end", iid=str(index),
-                             values=(table["name"], friendly_stamp(table["last_seen"]), megabytes(table["mb"])))
+        needle, on_tables = self.search.get().strip().casefold(), self.view.get() == "tables"
+        rows = result[self.view.get()]
+        for index, row in enumerate(rows):
+            if on_tables:
+                values, options = (row["name"], friendly_stamp(row["last_seen"]), megabytes(row["mb"]), ", ".join(row.get("connectors", ()))), {}
+            else:
+                values = (row["name"], row["status"], friendly_stamp(row["last"]), ", ".join(row["receiving"]), ", ".join(row["silent"]))
+                options = dict(image=kit.dot(TONES[row["status"]], self.tree))
+            if needle and needle not in " ".join(values).casefold(): continue
+            self.tree.insert("", "end", iid=str(index), values=values, **options)
         kit.sort_items(self.tree)  # A heading the analyst sorted by stays sorted.
-        count = len(result["tables"])
+        count, live = len(rows), sum(row["status"] == connectors.RECEIVING for row in result["connectors"])
         self.summary.set(f"{result['target']}  ·  {result['workspace'] or 'its workspace'}  ·  "
-                         f"{plural(count, 'table')} with data in the last {DAYS} days"
+                         f"{plural(len(result['tables']), 'table')} with data in the last {DAYS} days"
+                         + ("  ·  connectors couldn't be read" if result["connectors_problem"] else
+                            f"  ·  {live} of {plural(len(result['connectors']), 'connector')} receiving data")
                          + ("  ·  Log Analytics returned part of the answer" if result.get("partial") else ""))
         if self.tree.get_children(): self.empty.hide()
-        elif count: self.empty.show(f"No table matches “{self.search.get().strip()}”.", ("Clear search", lambda: self.search.set("")))
+        elif not on_tables and result["connectors_problem"]:
+            self.empty.show("The connectors couldn't be read. " + result["connectors_problem"], ("Try again", self.run))
+        elif not on_tables and not count: self.empty.show(f"{result['target']}'s workspace has no data connector installed.")
+        elif count: self.empty.show(f"No {'table' if on_tables else 'connector'} matches “{self.search.get().strip()}”.", ("Clear search", lambda: self.search.set("")))
         else: self.empty.show(f"No table in {result['target']}'s workspace received data in the last {DAYS} days.")
         self.sync()
 
     def save(self):
         result = self.shown()
         if self.app.busy or not result: return
-        stamp = datetime.now().strftime("%Y%m%d-%H%M")
-        path = filedialog.asksaveasfilename(parent=self.app.root, title="Save the log sources",
+        stamp, on_tables = datetime.now().strftime("%Y%m%d-%H%M"), self.view.get() == "tables"
+        name = re.sub(r'[<>:"/\\|?*]+', "-", result["target"])  # One that is told apart by its workspace has a slash.
+        path = filedialog.asksaveasfilename(parent=self.app.root, title="Save the log sources" if on_tables else "Save the connectors",
                                             initialdir=str(Path.home() / "Downloads"),
-                                            initialfile=f"log-sources-{result['target']}-{stamp}.csv",
+                                            initialfile=f"{'log-sources' if on_tables else 'connectors'}-{name}-{stamp}.csv",
                                             defaultextension=".csv", filetypes=(("CSV", "*.csv"),))
         if not path: return
-        write_csv(path, result)
+        (write_csv if on_tables else write_connectors_csv)(path, result)
         self.app.flash("Saved " + Path(path).name + ".")

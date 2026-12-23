@@ -2,7 +2,9 @@
 Usage table), how many Windows and Linux machines are online on the Azure Monitor Agent, and how many of the
 Windows ones send no Windows Security Events.
 
-Read-only. One query, through the Log Analytics query API with the app's Azure CLI session, against the
+With them, the workspace's data connectors (connectors).
+
+Read-only. One query for the tables, through the Log Analytics query API with the app's Azure CLI session, against the
 workspace named in the client's library target file: Lighthouse reaches every delegated workspace from the
 managing tenant, so nothing switches the session's subscription."""
 import csv
@@ -10,7 +12,8 @@ import json
 import uuid
 from pathlib import Path
 
-from .audit_evidence import LOGS
+from . import connectors
+from .audit_evidence import LOGS, csv_value
 from .auth_recovery import AuthenticationRequired
 from .desktop_backend import Stop, guid, require
 from .query_runner import QueryFailed, TIMED_OUT, failure, iso_duration, read_result
@@ -64,7 +67,8 @@ def parse(columns, rows):
 
 
 def read_sources(session, target, timeout=TIMEOUT):
-    """The log sources of library ``target``'s workspace (see parse), read now. Raises Stop when the target file
+    """The log sources of library ``target``'s workspace (see parse), read now, and its ``connectors`` (connectors.read), or
+    in ``connectors_problem`` why they couldn't be read: the tables are worth having without them. Raises Stop when the target file
     has no workspace ID or the session isn't in Azure public cloud, QueryFailed when Log Analytics doesn't run the
     query, and AuthenticationRequired when Microsoft wants a fresh sign-in."""
     require(session is not None, "Sign in on Connect first.")
@@ -91,7 +95,12 @@ def read_sources(session, target, timeout=TIMEOUT):
     require(not more, "The workspace returned more tables than this audit lists.")
     result = parse(columns, rows)
     result.update(target=target["target"], client=target.get("name") or "", workspace=azure.get("workspace_name") or "",
-                  partial=partial)
+                  partial=partial, connectors=[], connectors_problem="")
+    try: result["connectors"] = connectors.read(session, target, result["tables"], DAYS)
+    except (RuntimeError, OSError, ValueError) as error:
+        result["connectors_problem"] = (str(error).strip().splitlines() or [type(error).__name__])[0]
+    for table in result["tables"]:
+        table["connectors"] = [row["name"] for row in result["connectors"] if table["name"].casefold() in map(str.casefold, row["tables"])]
     return result
 
 
@@ -99,6 +108,17 @@ def write_csv(path, result):
     """One row per table: the client, the table, its last hour with data (UTC) and its volume in MB."""
     with open(path, "w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("Client target", "Client", "Table", "Last data (UTC)", "MB in the last 7 days"))
+        writer.writerow(("Client target", "Client", "Table", "Last data (UTC)", "MB in the last 7 days", "Connectors"))
         for table in result["tables"]:
-            writer.writerow((result["target"], result["client"], table["name"], table["last_seen"], table["mb"]))
+            writer.writerow([csv_value(value) for value in (result["target"], result["client"], table["name"], table["last_seen"],
+                                                            table["mb"], "; ".join(table.get("connectors", ())))])
+
+
+def write_connectors_csv(path, result):
+    """One row per data connector: whether its data arrives, and which of its data types do."""
+    with open(path, "w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("Client target", "Client", "Connector", "Publisher", "Status", "Last data (UTC)", "Receiving", "No data in 7 days", "Not sure"))
+        for row in result["connectors"]:
+            writer.writerow([csv_value(value) for value in (result["target"], result["client"], row["name"], row["publisher"], row["status"],
+                             row["last"], *("; ".join(row[kind]) for kind in ("receiving", "silent", "unsure")))])
