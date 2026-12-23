@@ -90,7 +90,7 @@ class FileTests(unittest.TestCase):
 
     def test_every_hunt_that_comes_with_the_app_can_be_read_and_its_kql_is_sound(self):
         found, problems = hunts.load(HUNTS, HUNTS / "none")
-        self.assertEqual(problems, []); self.assertEqual(len(found), 6)
+        self.assertEqual(problems, []); self.assertEqual(len(found), 9)
         samples = dict(text="Impossible travel", user="a@example.com", ip="192.0.2.1", domain="example.com", hash="a" * 64)
         for hunt in found:
             typed = {key: samples[spec["type"].removesuffix("_list")] for key, spec in hunt["inputs"].items()}
