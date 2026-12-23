@@ -175,6 +175,7 @@ class Issue:
     column: int    # 0-based, as Tk text indexes count; shown 1-based.
     length: int
     message: str
+    breaks: bool = False  # A warning that may be why KQL can't read the query (kql_parser decides), not just a name.
     fix: str = None  # What to write over those ``length`` characters to put it right, when the check knows.
 
     @property
@@ -229,12 +230,12 @@ class _Source:
         line = bisect.bisect_right(self.starts, offset) - 1
         return line + 1, offset - self.starts[line]
 
-    def issue(self, severity, offset, length, message, fix=None):
+    def issue(self, severity, offset, length, message, fix=None, breaks=False):
         line, column = self.position(offset)
         # A mark never runs past its own line: Tk would otherwise underline the line break as well.
         end = self.text.find("\n", offset)
         length = max(1, min(length, (len(self.text) if end < 0 else end) - offset))
-        return Issue(severity, line, column, length, message, fix)
+        return Issue(severity, line, column, length, message, breaks, fix)
 
     def spaced(self, offset, length, word):
         """``word`` with a space on each side that has none in the query (a&&b -> a and b)."""
@@ -362,12 +363,12 @@ def _word_operator(name, token, source, issues):
     lower = name.lower()
     if lower in WORD_OPERATORS:
         issues.append(source.issue("warning", token.start, len(name),
-                                   f"KQL operators are lowercase: write {lower}.", lower))
+                                   f"KQL operators are lowercase: write {lower}.", lower, True))
         return True
     close = difflib.get_close_matches(lower, _WORD_OPERATORS, n=1, cutoff=0.8) if len(name) >= 4 else None
     if close:
         issues.append(source.issue("warning", token.start, len(name),
-                                   f"KQL has no {name} operator. Did you mean {close[0]}?", close[0]))
+                                   f"KQL has no {name} operator. Did you mean {close[0]}?", close[0], True))
     return bool(close)
 
 
@@ -411,7 +412,7 @@ def check(query):
             match = _STEP.match(text, nxt.start) if nxt.kind == "word" else None
             if not match:
                 issues.append(source.issue("warning", nxt.start, len(nxt.text),
-                                           "A | is followed by a step, such as where or summarize."))
+                                           "A | is followed by a step, such as where or summarize.", None, True))
                 frame.step = None; continue
             word, skip_until = match.group(), match.end()
             step = word if word in OPERATORS else word.lower() if word.lower() in OPERATORS else None
@@ -420,11 +421,11 @@ def check(query):
                 report.marks.append(("step", nxt.start, match.end())); continue
             if step:
                 issues.append(source.issue("warning", nxt.start, len(word), f"KQL steps are lowercase: write {step}.",
-                                           step))
+                                           step, True))
             else:
                 close = difflib.get_close_matches(word.lower(), OPERATORS, n=1, cutoff=0.75)
                 issues.append(source.issue("warning", nxt.start, len(word), f"KQL has no {word} step."
-                                           + (f" Did you mean {close[0]}?" if close else ""), close[0] if close else None))
+                                           + (f" Did you mean {close[0]}?" if close else ""), close[0] if close else None, True))
                 if close:  # Read the rest of the step as the one meant, so its own slips show in the same pass.
                     frame.step, frame.names = close[0], close[0] in ("union", "join", "lookup")
             continue
@@ -432,10 +433,10 @@ def check(query):
             if token.text in ("&&", "||"):
                 word = "and" if token.text == "&&" else "or"
                 issues.append(source.issue("warning", token.start, 2, "KQL uses and / or, not " + token.text + ".",
-                                           source.spaced(token.start, 2, word)))
+                                           source.spaced(token.start, 2, word), True))
             elif token.text == "=" and frame.step in ("where", "filter"):
                 issues.append(source.issue("warning", token.start, 1, "Use == to compare in where (= names a column).",
-                                           "=="))
+                                           "==", True))
             continue
         if token.kind != "word" or token.start < skip_until: continue
         name = token.text

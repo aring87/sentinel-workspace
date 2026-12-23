@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import zlib
+from datetime import timedelta
 from ctypes import wintypes
 from pathlib import Path
 from unittest.mock import patch
@@ -37,6 +38,7 @@ from sentinel_app import catalog_page, query_runner, rule_builder_page  # noqa: 
 from sentinel_app import ui_kit as kit  # noqa: E402
 from sentinel_app import advice  # noqa: E402
 from sentinel_app import support_tools as support  # noqa: E402
+from sentinel_app import rule_tuning  # noqa: E402
 from sentinel_app.repository_catalog import catalog  # noqa: E402
 from sentinel_app.gov_onboarding import GOV_CLOUD  # noqa: E402
 from sentinel_app.gov_onboarding_dialog import GovOnboardingDialog  # noqa: E402
@@ -217,6 +219,13 @@ class Session:
     account = {"user": {"name": "analyst@example.com"}}
 
 
+TUNING_QUERY = """let window = 4h;
+SigninLogs
+| where TimeGenerated > ago(window)
+| where ResultType in ("50126", "50053")
+| summarize Failures = count(), Apps = make_set(AppDisplayName, 10) by UserPrincipalName, IPAddress
+| where Failures >= 20"""
+
 TEST_COLUMNS = ["TimeGenerated", "UserPrincipalName", "IPAddress", "ResultType", "Attempts"]
 TEST_SYNTAX_ERROR = ('ERROR: Bad Request({"error":{"message":"The request had some invalid properties","code":'
                      '"BadArgumentError","innererror":{"code":"SyntaxError","message":"A recognition error occurred '
@@ -329,6 +338,29 @@ KeyError: 'Brute force against Entra ID accounts'
 def answer_tool(args, timeout, env=None):
     code, out, err = TOOL_ANSWERS[tuple(args[1:])]
     return subprocess.CompletedProcess(args, code, out, err)
+
+
+def tuning_shots(app, session, root, shot):
+    page, now = app.tuning_page, rule_tuning.now()
+    keep, app.session = app.session, session
+    page.session = page.tried = session
+    page.found = [dict(name=name, workspace=workspace, workspace_id="%08d-1111-4111-8111-111111111111" % n, subscription="", sentinel=n < 4)
+                  for n, (name, workspace) in enumerate((("acme-primary", "law-example-sentinel"), ("bluesage-primary", "bluesage-sentinel"),
+                                                         ("fabrikam-primary", "fabrikam-law"), ("northwind-primary", "northwind-prod"),
+                                                         ("Contoso shared services", "DefaultWorkspace-EUS")))]
+    page.selected = {client["workspace_id"] for client in page.found[:4]}
+    app.show_page("tuning"); page.set_query(TUNING_QUERY); page.vars["lookback"].set("PT4H"); root.update()
+    page.tested = page.inputs()
+    for n, (client, every) in enumerate(zip(page.found[:3], (5, 30, 2))):
+        runs = [(now - timedelta(hours=back), (back * 7 + n) % 23 if back % every == 0 else 0) for back in reversed(range(168))]
+        page.results[client["workspace_id"]] = dict(client=client, runs=runs, status=rule_tuning.DONE)
+    lost = page.found[3]
+    page.results[lost["workspace_id"]] = dict(client=lost, runs=[], status="Couldn't run: Failed to resolve table 'SigninLogs'")
+    page.keep(); page.vars["threshold"].set("8"); page.clients.selection_set(page.found[0]["workspace_id"]); root.update()
+    app.status.set("Ready."); app.activity_badge.set("Ready", "success")
+    shot(root, "56-rule-tuning")
+    app.page_canvases[-1].yview_moveto(1); root.update(); shot(root, "57-rule-tuning-results")
+    app.session = keep
 
 
 def main():
@@ -541,6 +573,9 @@ def main():
 
     # ---- Query clients: every Azure answer is a sample
     capture_query(app, shot, data)
+
+    # ---- Rule tuning: sample counts for three clients (no Azure call), compared with an earlier run
+    tuning_shots(app, session, root, shot)
 
     # ---- Help, a failed task, and the offer to restore unsaved builder work
     help_window = app.open_help(); shot(help_window, "36-dialog-help"); help_window.destroy()

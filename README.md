@@ -70,7 +70,8 @@ Nothing in the app changes a live rule directly.
 - **Rule builder:** five guided steps (Back/Next), a Query box that colours KQL in a choice of
   themes and completes steps, tables, columns and functions as you type, a KQL check as you
   type (unclosed quotes and brackets, misspelt steps, tables, functions and operators, with the
-  line and column, and one click to put the suggested spelling in), **Run test query**
+  line and column, and one click to put the suggested spelling in) backed by Microsoft's own KQL
+  parser, which runs on the PC, **Run test query**
   against the connected workspace (read-only, row-capped), a schema check that flags every
   problem at once, and
   **Submit for approval**, which opens a ready-for-review pull request (a new rule is also
@@ -81,6 +82,11 @@ Nothing in the app changes a live rule directly.
   client, with **Save CSV…**; a client that fails or can't be reached is named with the reason and
   never stops the others. One sign-in to the managing tenant reaches every Lighthouse-delegated
   client; GCC High clients are listed as not queried.
+- **Rule tuning:** runs a rule's KQL in every client at once and counts the alerts it would have raised.
+  One sign-in in the managing tenant finds every delegated workspace (Azure Lighthouse). The rule's
+  schedule is replayed over the last 1 to 30 days, one Log Analytics query for each time it would have
+  run; the threshold, alert grouping and pause can then be changed without querying again. **Keep as
+  Before** compares a tuned rule with the original. Read-only.
 - **Support:** **Check this PC**, **Copy support info** (versions, checks and recent errors,
   without client data) and an optional notice when a newer version is in a shared folder.
   Unexpected errors are written to `desktop-data/logs/errors.log`.

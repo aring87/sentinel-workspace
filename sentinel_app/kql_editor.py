@@ -13,6 +13,7 @@ from tkinter import ttk
 
 from . import kql_assist as assist
 from . import kql_check
+from . import kql_parser
 from . import ui_kit as kit
 from .desktop_theme import FONTS, KQL_THEME, KQL_THEMES, px
 
@@ -125,7 +126,8 @@ class KqlEditor:
         while the box is empty."""
         text = self.text
         for tag in MARKS: text.tag_remove(tag, "1.0", "end")
-        report = self.report = self.paint()
+        report = self.paint()
+        self.report = report = kql_parser.refine(report) if report else None
         for issue in report.issues if report else ():
             start = f"{issue.line}.{issue.column}"
             text.tag_add("kql-" + issue.severity, start, f"{start}+{issue.length}c")

@@ -20,6 +20,7 @@ from . import __version__
 from .desktop_theme import configure_theme, COLORS, FONTS, TONES, px
 from . import advice
 from . import brand
+from . import kql_parser
 from . import org_logo
 from . import ui_kit as kit
 from .ui_kit import work_area, window_frame, on_a_monitor  # Window placement, shared with dialogs.
@@ -30,6 +31,7 @@ from . import contributor_access
 from .catalog_page import CatalogPage
 from .drift_page import DriftPage
 from .audit_page import AuditPage
+from .tuning_page import TuningPage
 from .onboarding_page import OnboardingPage
 from .query_page import QueryPage
 from .rule_builder_page import RuleBuilderPage
@@ -47,7 +49,7 @@ SETTINGS_KEYS = ("github_owner", "github_repo")
 UPDATE_CHECK_DELAY_MS = 500  # After start: latest.json in the update folder is read on a worker thread.
 
 # Page keys in notebook order, with navigation and header copy.
-PAGES = ("connect", "onboarding", "rules", "builder", "audit", "query")
+PAGES = ("connect", "onboarding", "rules", "builder", "audit", "query", "tuning")
 NAVIGATION = dict(
     connect=("Connect", "Choose a client and sign in", "connect",
              "Connect", "Sign in with your Microsoft account, then choose the client's workspace."),
@@ -59,6 +61,8 @@ NAVIGATION = dict(
            "Audit", "Choose a client and an audit: it reads that client's workspace and changes nothing."),
     query=("Query clients", "One query, many clients", "search",
            "Query clients", "Run one read-only KQL query on every client, or only the clients you tick."),
+    tuning=("Rule tuning", "Count alerts across clients", "shield",
+            "Rule tuning", "Run a rule's query in many clients at once and see how many alerts it would have raised."),
     onboarding=("Onboarding", "Add a client to the library", "cloud",
                 "Onboarding", "Add a client's Sentinel workspace to the rule library: a Lighthouse delegation in "
                 "its tenant and a client-file pull request."))
@@ -70,7 +74,7 @@ GITHUB_LOGIN_TIMEOUT_SECONDS = 900
 STATUS_PREVIEW_CHARS = 180
 CONTENT_MAX_WIDTH = 1320
 # The Rule builder takes the window's width: its query box and test results use every column there is.
-PAGE_MAX_WIDTH = dict(connect=CONTENT_MAX_WIDTH, builder=2400)
+PAGE_MAX_WIDTH = dict(connect=CONTENT_MAX_WIDTH, builder=2400, tuning=2400)
 SCROLL_TARGET_OFFSET = 140
 PROGRESS_REPORT_EVERY = 5
 FLASH_SECONDS = 8
@@ -258,6 +262,7 @@ class App:
         self.signin_cancel = None
         self.signin_window = "your browser"  # Where Microsoft asks the analyst to finish signing in.
         self.auth_recovery_attempts = set()
+        self.tuning = None  # The Rule tuning page once it has been opened (tuning_page).
         self.support_collecting = False  # Copy support info is running its checks.
         self.build()
         remembered = self.ui_state.get("client")
@@ -439,6 +444,12 @@ class App:
         label.pack(fill="x", pady=tuple(px(p) for p in pady))
         return label
 
+    @property
+    def tuning_page(self):
+        """The Rule tuning page, built the first time it is needed: its editor and tables would add to every start."""
+        if self.tuning is None: self.tuning = TuningPage(self, self.page_contents[PAGES.index("tuning")])
+        return self.tuning
+
     def current_page(self):
         return PAGES[self.tabs.index("current")] if hasattr(self, "tabs") else PAGES[0]
 
@@ -534,6 +545,8 @@ class App:
             self.audit_page.run()
         elif page == "query":
             self.query_page.run()
+        elif page == "tuning":
+            self.tuning_page.run()
         elif page == "onboarding":
             self.catalog_page.load()  # Shows which clients the library has, for example after a pull request merges.
         else:
@@ -620,10 +633,23 @@ class App:
                 part.bind("<Leave>", lambda event, i=index: self.paint_nav(i))
             row.bind("<Return>", lambda event, n=name: self.show_page(n))
             row.bind("<space>", lambda event, n=name: self.show_page(n))
-            kit.tooltip(row, f"{title}  (Ctrl+{index + 1})")
+            kit.tooltip(row, f"{title}  (Ctrl+{index + 1})\n{description}")
             self.nav.append(dict(row=row, title=label, description=detail, marker=marker, parts=parts, icon=glyph))
         # The account panel and links were packed first to keep the bottom of the sidebar; Tab reaches them last.
         session.lift(); footer.lift()
+        def fit(event=None):
+            """Drop the pages' descriptions (their tooltips keep them) when a short window, the signed-in account
+            or a logo leaves too little room, so the last page is never covered."""
+            if side.winfo_height() <= 1: return
+            room = (side.winfo_height() - self.nav[0]["row"].winfo_y() - session.winfo_reqheight() - footer.winfo_reqheight()
+                    - px(14) - px(18))
+            full = sum(item["title"].winfo_reqheight() + item["description"].winfo_reqheight() + 2 * px(9) + 2 + 2 * px(2)
+                       for item in self.nav)
+            for item in self.nav:
+                shown = bool(item["description"].winfo_manager())
+                if full <= room and not shown: item["description"].pack(anchor="w")
+                elif full > room and shown: item["description"].pack_forget()
+        for widget in (side, session, footer): widget.bind("<Configure>", fit, add="+")
 
     def open_help(self):
         """The desktop guide, in a window of its own (F1). It works in the packaged exe, where a .md file
@@ -1182,6 +1208,7 @@ class App:
         if hasattr(self, "audit_page"): self.audit_page.update()  # It lists the library's clients.
         if hasattr(self, "onboarding_page"): self.onboarding_page.update()  # It marks the clients the library has.
         if hasattr(self, "query_page"): self.query_page.update()  # It lists the library's clients.
+        if self.tuning: self.tuning.update()  # It names clients as the library does.
 
     # ------------------------------------------------------------ navigation
     def scroll_into_view(self, widget, only_if_hidden=False):
@@ -1235,6 +1262,7 @@ class App:
         if name == "audit" and hasattr(self, "audit_page"): self.audit_page.opened()
         if name == "onboarding" and hasattr(self, "onboarding_page"): self.onboarding_page.opened()
         if name == "query" and hasattr(self, "query_page"): self.query_page.opened()
+        if name == "tuning": self.tuning_page.opened()
         if getattr(self, "last_page", None) not in (None, name):
             self.focus_page_default(name)
         self.last_page = name
@@ -1247,6 +1275,7 @@ class App:
             elif name == "audit": self.audit_page.client_box.focus_set()
             elif name == "onboarding": self.onboarding_page.search_entry.focus_set()
             elif name == "query": self.query_page.text.focus_set()
+            elif name == "tuning": self.tuning_page.text.focus_set()
         except (tk.TclError, KeyError, AttributeError):
             pass
 
@@ -1594,6 +1623,7 @@ class App:
         if hasattr(self, "audit_page"): self.audit_page.sync()
         if hasattr(self, "onboarding_page"): self.onboarding_page.sync()
         if hasattr(self, "query_page"): self.query_page.sync()
+        if self.tuning: self.tuning.sync()
 
     def sync_connection(self):
         """Enable selectors and workspace actions only when there is something to act on."""
@@ -2313,6 +2343,7 @@ def main():
         report_startup_failure(error)
         return
     if app.start_zoomed: root.after_idle(lambda: root.state("zoomed"))
+    kql_parser.PARSER.warm()  # Ready by the time a query is typed; kql_check works alone until then.
     root.mainloop()
 
 

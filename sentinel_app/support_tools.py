@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import __version__
+from .kql_parser import PARSER
 
 MIN_AZURE_CLI = (2, 76)
 LATEST_FILE = "latest.json"
@@ -245,7 +246,8 @@ def system_facts(tk_version, data):
         windows = platform.platform()
     bits = "64-bit" if sys.maxsize > 2 ** 32 else "32-bit"
     return [("App version", f"{__version__} ({build})"), ("Windows", f"{windows} ({platform.machine() or 'unknown'})"),
-            ("Python", f"{sys.version.split()[0]} ({bits})"), ("Tk", str(tk_version)), ("Data folder", str(data))]
+            ("Python", f"{sys.version.split()[0]} ({bits})"), ("Tk", str(tk_version)), ("KQL parser", "running" if PARSER.ready else "not running; quick check only"),
+            ("Data folder", str(data))]
 
 
 _REDACTIONS = (

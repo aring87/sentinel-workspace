@@ -234,7 +234,7 @@ class SupportInfoTests(unittest.TestCase):
 
     def test_support_text_lists_versions_checks_and_the_redacted_log(self):
         facts = support.system_facts("8.6.15", Path(self.temp.name))
-        self.assertEqual([key for key, _ in facts], ["App version", "Windows", "Python", "Tk", "Data folder"])
+        self.assertEqual([key for key, _ in facts], ["App version", "Windows", "Python", "Tk", "KQL parser", "Data folder"])
         checks = [support.Check("azure_cli", "Azure CLI", True, "2.79.0 is installed.", "2.79.0"),
                   support.Check("github_signin", "GitHub sign-in", True, "Signed in as octo-analyst.", "signed in"),
                   support.Check("app_version", "App version", False, "x", "2.1.0; 2.2.0 is available in the update folder")]

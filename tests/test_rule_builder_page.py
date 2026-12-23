@@ -177,7 +177,7 @@ class RuleBuilderPageTests(unittest.TestCase):
         form.update(query='SigninLogs | where (a == "b')
         self.assertEqual(dict(collect_issues(form))["query"],
                          "Line 1, column 20: This ( is never closed. Add ). (1 more under the query box)")
-        form.update(query="SignLogs | wher a = 1 && b")  # Warnings only: the analyst may mean it (a custom table).
+        form.update(query="SignLogs | take 1")  # A warning only: the analyst may mean it (a custom table).
         self.assertEqual(collect_issues(form), [])
 
     def test_check_flags_every_problem_at_once_and_marks_the_steps(self):

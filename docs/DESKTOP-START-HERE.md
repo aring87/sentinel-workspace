@@ -4,8 +4,8 @@ Open **Sentinel Workspace.exe** (from a copy of the repository, Start-Sentinel.c
 2.76+ must be installed on the PC. GitHub CLI is needed only for the rule library and for
 submitting rules for approval.
 
-The app has six sections in the sidebar: **Connect**, **Onboarding**, **Rules**, **Rule builder**,
-**Audit** and **Query clients** (Ctrl+1 to Ctrl+6). The status bar shows the app version,
+The app has seven sections in the sidebar: **Connect**, **Onboarding**, **Rules**, **Rule builder**,
+**Audit**, **Query clients** and **Rule tuning** (Ctrl+1 to Ctrl+7). The status bar shows the app version,
 **About Sentinel Workspace** at the foot of the sidebar shows the version, the Python and Tk
 builds (Tk with its patch level, such as 8.6.15) and the app data folder, and a welcome banner
 on Connect points a new analyst at the two things to set up until a client or a rule library
@@ -255,8 +255,11 @@ don't stop anything: a step KQL doesn't have (`| wher`, with the one you probabl
 a step in capitals, `=` instead of `==` in `where`, `&&` or `||` instead of `and` / `or`,
 a table name a letter or two off a common one (`SignLogs`: did you mean `SigninLogs`?), and
 a built-in function or `where` operator a letter or two off or in capitals (`tostrng(`,
-`contians`, `AND`). Custom tables, your own functions and watchlists are never flagged. The
-check reads only the query's shape; Run test query, below, is the real test.
+`contians`, `AND`). Custom tables, your own functions and watchlists are never flagged. Microsoft's
+own KQL parser, the one behind Azure's query editors, checks the query too: it finds anything KQL
+can't read, such as a missing comma or a missing `by`, and turns a likely slip red when it really
+breaks the query. It runs on this PC and sends nothing. It doesn't know a client's tables, columns
+or saved functions; Run test query, below, is the real test for those.
 
 When the check knows the spelling it suggests, a link beside the line puts it in: **Change to
 where** for one slip, **Fix all 3** for several. You can also right-click an underlined word
@@ -348,6 +351,44 @@ with a share for every client, and the line above the list says so. **Save CSV�
 the client, workspace and status beside it and one line for each client without rows. Text that a
 spreadsheet could run as a formula is escaped with a leading apostrophe. Signing out
 clears the results, and neither they nor the query are kept when the app closes.
+
+## Rule tuning
+
+**Rule tuning** shows how many alerts a rule would have raised in each client, before you deploy a
+change. It only reads: nothing is saved, changed or deployed.
+
+1. On **Connect**, sign in with your account in the **managing tenant** (your own, not a client's).
+   Azure Lighthouse reaches every client from there. Rule tuning then lists every workspace your
+   sign-in can see and ticks the ones with Microsoft Sentinel. Clients in the rule library go by
+   their library name.
+2. Paste a query, or select **Use the Rule builder's rule**. In the Rule builder, **Test in all
+   clients…** on Query & schedule does the same. To tune a library rule, open it there first with
+   **Edit existing rule…**.
+3. Set the schedule, the threshold and the **Test period**, then select **Run test** (F5, or
+   Shift+Enter in the Query box).
+
+The test replays the rule: one query for each time it would have run in the test period, each with
+that run's own Look back and its own `ago()` and `now()`. Log Analytics itself reads and runs the
+query in each client's workspace, so all of KQL works, with that client's own tables, functions and
+watchlists. If a client lacks a table, its **Status** says so and the others carry on.
+
+Results stay on screen while you tune. A new **threshold**, **Each run raises** or **Pause after an
+alert** is applied at once, without asking Log Analytics again. A new query, schedule or test period
+needs another run. **Keep as Before** sets the counts aside, so the next run shows the change for each
+client. Select a client to see the runs that would have alerted, and **Show results** to read one.
+**Send to Rule builder** takes the tuned rule back to be checked and submitted.
+
+What the numbers mean:
+
+- An alert usually opens one ticket. If the rule groups alerts into incidents there can be fewer
+  tickets than alerts, and none if it doesn't create incidents.
+- Events that reached the workspace late are counted, though the real run may have missed them.
+- A saved function or parser that uses `ago()` or `now()` inside still uses today's time.
+- Near real-time rules are tested every 5 minutes, so they may count fewer alerts than they raise.
+
+Log Analytics allows each person 200 queries in 30 seconds, so a big test takes a while: the line
+under the clients gives the number of queries and the least time. One test runs at most 6,000. Rules
+that run every 5 minutes need a short test period or fewer clients. **Stop** keeps what has finished.
 
 ## Onboarding
 
@@ -511,11 +552,13 @@ folder can't be written (for example under Program Files).
 ## Keyboard shortcuts
 
 - **F1** opens this guide.
-- **Ctrl+1** to **Ctrl+6** open Connect, Onboarding, Rules, Rule builder, Audit and Query clients.
+- **Ctrl+1** to **Ctrl+7** open Connect, Onboarding, Rules, Rule builder, Audit, Query clients and
+  Rule tuning.
 - **Ctrl+F** goes to the search box on Rules, Audit, Onboarding and Query clients, or to the client list on Connect.
 - **F5** refreshes the current page: subscriptions on Connect, the rules or the library on
   Rules (the workspace rules on Drift), the GitHub sign-in check in the Rule builder, the
-  chosen audit on Audit, the rule library on Onboarding, and the query on Query clients.
+  chosen audit on Audit, the rule library on Onboarding, the query on Query clients,
+  and the test on Rule tuning.
 - **Ctrl+N** starts a new rule, and **Ctrl+S** saves the draft in the Rule builder.
 - **Ctrl+Page Down** and **Ctrl+Page Up** move to the next and previous Rule builder step.
 - In the Query box, **Tab** indents, **Ctrl+Tab** moves on and **Shift+Enter** runs the test

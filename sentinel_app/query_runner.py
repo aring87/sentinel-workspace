@@ -61,10 +61,9 @@ def iso_duration(seconds):
     return f"PT{seconds}S"
 
 
-def capped_query(query, limit=ROW_LIMIT):
-    """The query with ``| take limit+1`` appended on a line of its own, so a trailing // comment can't
-    swallow it. Comment-only lines and semicolons at the end are dropped first: after a final ';' the
-    cap would start a statement of its own."""
+def trimmed_query(query):
+    """The query ready for a step to be added on a line of its own. Comment-only lines and semicolons at
+    the end are dropped first: after a final ';' the added step would start a statement of its own."""
     lines = str(query or "").replace("\r\n", "\n").split("\n")
     while True:
         while lines and (not lines[-1].strip() or lines[-1].strip().startswith("//")): lines.pop()
@@ -73,7 +72,13 @@ def capped_query(query, limit=ROW_LIMIT):
     text = "\n".join(lines).rstrip()
     require(text, "The query is empty. Paste the KQL query first.")
     require(not text.endswith("|"), "The query ends with |. Remove it or finish the last step.")
-    return text + "\n| take " + str(limit + 1)
+    return text
+
+
+def capped_query(query, limit=ROW_LIMIT):
+    """The query with ``| take limit+1`` appended on a line of its own, so a trailing // comment can't
+    swallow it."""
+    return trimmed_query(query) + "\n| take " + str(limit + 1)
 
 
 def innermost(error):
