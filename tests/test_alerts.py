@@ -112,6 +112,14 @@ class FillTests(unittest.TestCase):
             jobs, left_out, _ = hunts.fill(hunt, typed); self.assertEqual((len(jobs), left_out), (7, []))
         self.assertTrue(hunts.fill(hunt, {})[0][0]["text"].startswith("let accounts = dynamic([]); AuditLogs"))
 
+    def test_the_new_privileged_user_hunt_takes_both_accounts_and_the_address(self):
+        hunt = self.hunts["New user assigned to privileged role"]
+        typed = alerts.fill(hunt, self.alert); self.assertEqual(typed, dict(accounts="a@b.com, c@d.com", addresses="1.1.1.1"))
+        jobs, left_out, _ = hunts.fill(hunt, typed); self.assertEqual((len(jobs), left_out), (11, []))
+        only = lambda **typed: [job["name"] for job in hunts.fill(hunt, typed)[0]]
+        self.assertEqual(only(), ["Roles given and how"])  # An alert that names only an app still shows the role.
+        self.assertEqual(only(addresses="1.1.1.1"), ["Roles given and how", "Other accounts from the address"])
+
     def test_an_input_for_one_value_is_left_when_the_alert_names_several(self):
         hunt = dict(inputs=dict(who=dict(type="user"), ip=dict(type="ip"), note=dict(type="text")))
         self.assertEqual(alerts.fill(hunt, self.alert), dict(ip="1.1.1.1"))
@@ -119,6 +127,8 @@ class FillTests(unittest.TestCase):
     def test_the_hunt_made_for_the_alert_is_offered(self):
         name = lambda title: (alerts.suggest(self.hunts.values(), dict(title=title)) or {"name": None})["name"]
         self.assertEqual(name(ROLE), "Privileged role and sign-in method changes"); self.assertEqual(name(INBOX), "Suspicious inbox rules")
+        for title in ("New User Assigned to Privileged Role", "User Assigned New Privileged Role"):
+            self.assertEqual(name(title), "New user assigned to privileged role")
         self.assertEqual(name("MFA disabled for a user"), "Privileged role and sign-in method changes")
         self.assertEqual(name("Impossible travel activity"), "Compromised account")
         self.assertIsNone(name("Because of a controller"))  # Neither BEC nor role.

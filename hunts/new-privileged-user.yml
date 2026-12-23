@@ -1,0 +1,197 @@
+name: New user assigned to privileged role
+description: >-
+  Is a new admin role expected? Who gave it and how, whether that is normal for them, how both accounts were signed in,
+  and what was done with the access. Put both accounts in Accounts. Read the first query first.
+lookback: 30d
+alerts: [new user assigned, assigned to privileged role, privileged role, new privileged role]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    hint: Who got the role and who gave it
+  addresses:
+    label: IP addresses
+    type: ip_list
+    hint: Where the role was given from
+queries:
+  - name: Roles given and how
+    description: >-
+      Start here. "PIM activation" by the person's own account is the usual harmless cause. Worst is a Tier 0 role given
+      outside PIM, to oneself, or by an app nobody knows. Reason is what was typed in PIM. Unlike the alert, this shows
+      groups and roles without "Admin" in the name too.
+    techniques: [T1098.003]
+    tables: [AuditLogs]
+    always: true
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Add member to role", "Add eligible member to role", "Add scoped member to role", "elevated their access")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where array_length(accounts) == 0 or Actor in~ (accounts) or Targets has_any (accounts)
+      | mv-apply Item = TargetResources on (
+          extend Kind = tostring(Item.type), Name = iff(isempty(tostring(Item.userPrincipalName)), tostring(Item.displayName), tostring(Item.userPrincipalName))
+          | summarize Target = take_anyif(Name, Kind in~ ("User", "ServicePrincipal", "Group")),
+              TargetType = take_anyif(Kind, Kind in~ ("User", "ServicePrincipal", "Group")), RoleItem = take_anyif(Name, Kind =~ "Role"))
+      | extend RoleSet = extract(@'"Role\.DisplayName"[^}]*"newValue":"\\?"?([^"\\]+)', 1, Targets)
+      | extend Role = iff(isempty(RoleSet), RoleItem, RoleSet)
+      | extend How = case(
+          OperationName has "elevated their access", "Took over Azure access",
+          OperationName has "outside of PIM", "Outside PIM",
+          OperationName has "PIM activation", "PIM activation",
+          OperationName has "eligible", "Made eligible",
+          Actor startswith "MS-PIM" or OperationName has "in PIM", "Through PIM",
+          "Directly")
+      | extend Tier = case(
+          Role in~ ("Global Administrator", "Company Administrator", "Privileged Role Administrator", "Privileged Authentication Administrator",
+            "Hybrid Identity Administrator", "Application Administrator", "Cloud Application Administrator", "Conditional Access Administrator",
+            "Security Administrator", "Domain Name Administrator", "External Identity Provider Administrator", "Partner Tier2 Support",
+            "Directory Synchronization Accounts") or How == "Took over Azure access", "Tier 0",
+          Role has "Administrator" or Role has "Operator" or Role has "Writers", "High",
+          "Other")
+      | extend ToSelf = Actor =~ Target and How != "PIM activation"
+      | project TimeGenerated, Tier, Role, How, Target, TargetType, Actor, ActorIP, ToSelf, Result, Reason = ResultReason, OperationName
+      | sort by TimeGenerated desc
+
+  - name: Is it normal for who gave it
+    description: >-
+      Every role the accounts gave in the time range. Someone who gives roles most weeks is likely an admin doing their job.
+      One day only, or a new address, needs a phone call.
+    techniques: [T1098.003]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Add member to role", "Add eligible member to role", "Add scoped member to role")
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | summarize Events = count(), Days = dcount(startofday(TimeGenerated)), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+          Operations = make_set(OperationName, 5) by Actor, ActorIP
+      | sort by LastSeen desc
+
+  - name: Account created, invited or enabled
+    description: >-
+      An account made, invited as a guest or switched back on shortly before it got the role is a strong sign of a backdoor.
+    techniques: [T1136.003, T1098]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | where OperationName in~ ("Add user", "Invite external user", "Redeem external user invite", "Redeem extern user invite", "Enable account", "Restore user")
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress), Targets = tostring(TargetResources)
+      | where Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Target = tostring(TargetResources[0].userPrincipalName), Actor, ActorIP,
+          ConcernsAccounts = Targets has_any (accounts)
+      | sort by TimeGenerated desc
+
+  - name: MFA, password and device changes
+    description: >-
+      On either account. A reset or new sign-in method just before the role was given suggests that the account was taken
+      over first; just after, that someone is making sure they can come back.
+    techniques: [T1098.005, T1556.006]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Targets = tostring(TargetResources)
+      | where OperationName has_any ("security info", "Reset password", "Reset user password", "Change password", "Change user password",
+            "Add passwordless phone sign-in credential", "Create application password for user", "Add registered owner to device", "Register device")
+          or (OperationName =~ "Update user" and Targets has_any ("StrongAuthenticationMethod", "StrongAuthenticationRequirement", "StrongAuthenticationUserDetails"))
+      | extend Actor = iff(isempty(tostring(InitiatedBy.user.userPrincipalName)), tostring(InitiatedBy.app.displayName),
+          tostring(InitiatedBy.user.userPrincipalName)), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts) or Targets has_any (accounts)
+      | project TimeGenerated, OperationName, Result, ResultReason, Target = tostring(TargetResources[0].userPrincipalName), Actor, ActorIP
+      | sort by TimeGenerated desc
+
+  - name: Sign-ins by address
+    description: >-
+      Newest addresses first. Look for one first seen just before the role was given, a new country, no MFA, or a risk level.
+      Find ActorIP from the first query here.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts)
+      | summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Successful = countif(ResultType == "0"),
+          Failed = countif(ResultType != "0"), WithoutMFA = countif(ResultType == "0" and AuthenticationRequirement =~ "singleFactorAuthentication"),
+          Risk = make_set_if(RiskLevelDuringSignIn, RiskLevelDuringSignIn in~ ("low", "medium", "high"), 3),
+          Apps = make_set(AppDisplayName, 10), Browsers = make_set(UserAgent, 3) by UserPrincipalName, IPAddress, Location
+      | sort by FirstSeen desc
+
+  - name: What the accounts changed
+    description: >-
+      Everything both accounts did in Entra ID, newest first. Compare what came after the role was given with what they did before.
+    techniques: [T1098]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | extend Changed = iff(isempty(tostring(TargetResources[0].userPrincipalName)), tostring(TargetResources[0].displayName),
+          tostring(TargetResources[0].userPrincipalName))
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Changed = make_set(Changed, 10)
+          by Actor, ActorIP, Category, OperationName, Result
+      | sort by LastSeen desc
+
+  - name: Ways back in
+    description: >-
+      App secrets, consents, sign-in policies, federation, group owners and removed admins, by either account. Any of these
+      after the role was given makes it an incident until explained: taking the role away doesn't undo them.
+    techniques: [T1098.001, T1528, T1556.009, T1484.002, T1531]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts)
+      | where OperationName has_any ("Certificates and secrets management", "Add service principal credentials", "Add app role assignment to service principal",
+          "Consent to application", "Add delegated permission grant", "Add owner to application", "Add owner to service principal", "Add owner to group",
+          "conditional access policy", "Authentication Methods Policy", "authorization policy", "named location", "Set domain authentication",
+          "Set federation settings on domain", "Update role setting", "Remove member from role", "Remove eligible member from role",
+          "Disable account", "Delete user")
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, Changed = tostring(TargetResources[0].displayName), Targets = tostring(TargetResources)
+      | sort by TimeGenerated desc
+
+  - name: Azure access and changes
+    description: >-
+      What the accounts did in Azure. Role assignments, elevateAccess, key and secret reads, and turned-off logging matter most.
+    techniques: [T1098.003, T1562.008]
+    tables: [AzureActivity]
+    query: |
+      AzureActivity
+      | where Caller in~ (accounts)
+      | extend Notable = OperationNameValue has_any ("roleAssignments", "elevateAccess", "listKeys", "vaults", "diagnosticSettings", "alertRules")
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Groups = make_set(ResourceGroup, 5)
+          by Notable, Caller, OperationNameValue, ActivityStatusValue, CallerIpAddress
+      | sort by Notable desc, LastSeen desc
+
+  - name: Mailbox and Exchange changes
+    description: Forwarding, inbox rules, access to other mailboxes and Exchange admin rights given by the accounts.
+    techniques: [T1098.002, T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts)
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules", "Set-Mailbox", "Add-MailboxPermission", "Add-RecipientPermission",
+          "New-TransportRule", "Set-TransportRule", "New-ManagementRoleAssignment", "Add-RoleGroupMember", "Set-AdminAuditLogConfig")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, OfficeObjectId, Parameters
+      | sort by TimeGenerated desc
+
+  - name: Other accounts from the address
+    description: >-
+      Who else signed in from where the role was given. Tick every client and run it again: the same address at clients that
+      have nothing to do with each other is an attacker, or your own team's office or VPN.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where IPAddress in (addresses)
+      | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"), FirstSeen = min(TimeGenerated),
+          LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 10) by UserPrincipalName, IPAddress, Location
+      | sort by Successful desc, Failed desc
+
+  - name: Other alerts on the accounts
+    description: A phishing, token, risky sign-in or password alert before this one turns a question into an incident.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description
+      | sort by TimeGenerated desc
