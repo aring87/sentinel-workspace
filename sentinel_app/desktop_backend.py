@@ -14,7 +14,7 @@ from urllib.error import URLError
 from urllib.parse import quote
 from urllib.request import urlopen
 from .auth_recovery import AuthenticationRequired, SignInCancelled, signin_was_cancelled, azure_error, recovery_scope
-from .signin_process import run_signin
+from .signin_process import run_query, run_signin
 from .lighthouse_onboarding import CLI, Onboard, Stop, guid, require
 
 from .same_tenant_onboarding import SameTenantOnboard, validate_app_config, onboarding_mode
@@ -103,7 +103,9 @@ class Session:
         self.signed_in = False
         self._signin_cancel = None
 
-    def execute(self, executable, args, data=None, timeout=900):
+    def execute(self, executable, args, data=None, timeout=900, cancel=None):
+        """Run a tool. ``cancel`` (an Event) makes it stoppable, for ``az rest`` reads only: stopping a
+        deployment halfway would leave its outcome unknown."""
         require(executable, "Required tool is missing. Install Azure CLI / GitHub CLI and restart this app.")
         auth_command = executable == self.az_exe and (
             tuple(args[:1]) in (("login",), ("logout",)) or tuple(args[:2]) in (("cloud", "show"), ("cloud", "set")))
@@ -125,6 +127,11 @@ class Session:
             require(not executable.lower().endswith((".cmd", ".bat")),
                     "Cannot safely cancel this Azure CLI wrapper. Repair the Azure CLI installation and restart the app.")
             return run_signin([executable, *map(str, args)], self.env, self._signin_cancel, timeout)
+        if cancel is not None:
+            require(self._is_query(args), "Only log queries can be cancelled.")
+            require(not executable.lower().endswith((".cmd", ".bat")),  # As above: the wrapper's child would live on.
+                    "Cannot safely cancel this Azure CLI wrapper. Repair the Azure CLI installation and restart the app.")
+            return run_query([executable, *map(str, args)], self.env, cancel, timeout)
         try:
             result = subprocess.run([executable, *map(str, args)], input=data or "", text=True,
                 encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -134,16 +141,25 @@ class Session:
             raise Stop("The operation timed out. A cloud change may still be running; inspect its status before retrying.")
         return result
 
+    @staticmethod
+    def _is_query(args):
+        """``az rest`` against a workspace's query endpoint of the Log Analytics API (after any interpreter
+        arguments), which only reads."""
+        args = [str(arg) for arg in args]
+        return "rest" in args[:3] and "--url" in args[:-1] and re.fullmatch(
+            r"https://api\.loganalytics\.io/v1/workspaces/[0-9a-f-]{36}/query", args[args.index("--url") + 1]) is not None
+
     def authentication_tenant(self):
         return (self.account or {}).get("tenantId") or self.login_tenant
 
-    def az(self, *args, timeout=None):
+    def az(self, *args, timeout=None, cancel=None):
         """Run Azure CLI and return its JSON. ``timeout`` (seconds) replaces execute's default for a
-        read that should give up sooner, such as a test query."""
+        read that should give up sooner, such as a test query. ``cancel`` (an Event) stops a log query."""
         signing_in = bool(args and args[0] == "login")
         # Azure CLI emits its claims-challenge recovery command as a warning.
         flags = ["--output", "json"]
         extra = {} if timeout is None else {"timeout": timeout}
+        if cancel is not None: extra["cancel"] = cancel
         result = self.execute(self.az_exe, [*args, *flags], **extra)
         details = result.stderr.strip()
         if signing_in:

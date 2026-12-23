@@ -76,6 +76,11 @@ Nothing in the app changes a live rule directly.
   **Submit for approval**, which opens a ready-for-review pull request (a new rule is also
   added to the deploy workflows' rule dropdowns in the same commit, so the repository's
   dropdown check passes). **My submissions** follows each one to merge. Unsaved work is autosaved and offered back after a crash.
+- **Query clients:** one read-only KQL query run on every client in the library, or the clients
+  ticked, five at a time with progress and **Cancel**. The rows come back in one list labelled by
+  client, with **Save CSV…**; a client that fails or can't be reached is named with the reason and
+  never stops the others. One sign-in to the managing tenant reaches every Lighthouse-delegated
+  client; GCC High clients are listed as not queried.
 - **Support:** **Check this PC**, **Copy support info** (versions, checks and recent errors,
   without client data) and an optional notice when a newer version is in a shared folder.
   Unexpected errors are written to `desktop-data/logs/errors.log`.

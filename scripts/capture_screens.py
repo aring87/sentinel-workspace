@@ -43,6 +43,7 @@ from sentinel_app.gov_onboarding_dialog import GovOnboardingDialog  # noqa: E402
 from sentinel_app.rule_review_dialog import ReviewDialog  # noqa: E402
 from sentinel_app.assignment_dialog import AssignmentDialog  # noqa: E402
 from sentinel_app.preview_dialog import PreviewDialog  # noqa: E402
+from sentinel_app.signin_process import QueryCancelled  # noqa: E402
 from sentinel_app.duplicate_dialog import DuplicateDialog  # noqa: E402
 from sentinel_app import duplicate_workflow  # noqa: E402
 from sentinel_app.workflow_history_dialog import WorkflowHistoryDialog  # noqa: E402
@@ -227,6 +228,79 @@ def test_rows():
     people = ["adele.vance", "alex.wilber", "diego.siciliani", "grady.archie", "isaiah.langer", "megan.bowen"]
     return [["2026-11-09T%02d:%02d:00Z" % (8 + index // 4, (index * 13) % 60), people[index % 6] + "@contoso.com",
              "203.0.113.%d" % (20 + index * 7), "50126", str(24 + index * 3)] for index in range(12)]
+
+
+# Query clients: a library whose clients answer the same query differently.
+QUERY_CLIENTS = (  # (client, workspace, enabled, how many rows it answers with, or Azure's error)
+    ("acme", "law-example-sentinel", True, 12), ("bluesage", "bluesage-sentinel", True, 160),
+    ("contoso-retail", "law-contoso-retail", True, 0),
+    ("fabrikam-gcch", "law-fabrikam-gov", True, "gov"), ("litware", "law-litware", True,
+     'ERROR: Forbidden({"error":{"message":"The provided credentials have insufficient access to perform the requested '
+     'operation","code":"InsufficientAccessError","correlationId":"00000000-0000-4000-8000-000000000000"}})'),
+    ("northwind", "northwind-prod", True,
+     'ERROR: Bad Request({"error":{"message":"The request had some invalid properties","code":"BadArgumentError",'
+     '"innererror":{"code":"SemanticError","message":"A semantic error occurred.","innererror":{"code":"SEM0100",'
+     '"message":"Failed to resolve table or column expression named \'SigninLogs\'"}}}})'),
+    ("proseware", "law-proseware", False, 3))
+CLIENT_QUERY = ('SigninLogs\n| where ResultType != "0"\n| summarize Attempts = count() by UserPrincipalName, IPAddress\n'
+                '| where Attempts > 20\n| order by Attempts desc')
+
+
+def query_library():
+    files = {}
+    for index, (client, workspace, enabled, answer) in enumerate(QUERY_CLIENTS):
+        azure = dict(workspace_name=workspace, workspace_id=f"{index:08d}-7777-4777-8777-777777777777",
+                     subscription_id=SUB if index != 4 else "44444444-4444-4444-8444-444444444444")
+        if answer == "gov": azure["cloud"] = GOV_CLOUD
+        files["clients/" + client + "/workspace.yml"] = json.dumps(dict(
+            version=1, target=client + "-primary", client=client, enabled=enabled, azure=azure, rules=[])).encode()
+    return catalog(files, "contoso-soc/detection-as-code / main", "9f3c2a1", identity="analyst")
+
+
+class QuerySession(Session):
+    """Answers each client's query from QUERY_CLIENTS. While ``hold`` is set, the third client on waits for it."""
+
+    def __init__(self, folder):
+        self.folder, self.hold = Path(folder), None
+
+    def az(self, *args, timeout=None, cancel=None):
+        if args[:2] == ("cloud", "show"): return {"name": "AzureCloud"}
+        index = int(args[args.index("--url") + 1].split("/workspaces/")[1][:8])
+        answer = QUERY_CLIENTS[index][3]
+        while self.hold is not None and index > 1 and not cancel.is_set() and not self.hold.wait(0.05): pass
+        if cancel.is_set(): raise QueryCancelled()
+        if isinstance(answer, str): raise backend.Stop(answer)
+        people = [row[1:3] + [int(row[4])] for row in test_rows()]
+        rows = [people[row % len(people)][:2] + [90 - row % 70] for row in range(answer)]
+        return {"tables": [{"name": "PrimaryResult", "columns": [{"name": name} for name in
+                            ("UserPrincipalName", "IPAddress", "Attempts")], "rows": rows}]}
+
+
+def capture_query(app, shot, folder, wide=False):
+    """Query clients: ready to run, running, cancelled, the combined results, and one client's explanation."""
+    root, page, before = app.root, app.query_page, (app.session, app.catalog_page.snapshot, app.subscriptions_listed)
+    def finish():
+        for _ in range(200):
+            settle(root, 50)
+            if not app.busy: return
+        raise RuntimeError("The sample query didn't finish.")
+    session = app.session = QuerySession(folder); app.subscriptions_listed = True
+    app.catalog_page.snapshot = query_library(); app.show_page("query"); page.update()
+    kit.set_text(page.text, CLIENT_QUERY); page.check_kql(); settle(root)
+    if not wide:
+        shot(root, "50-query-ready")
+        session.hold = threading.Event(); page.run(); settle(root, 900); shot(root, "51-query-running")
+        page.stop(); finish(); shot(root, "52-query-cancelled"); session.hold = None
+    page.run(); finish(); app.status.set("Ready."); app.activity_badge.set("Ready", "success")
+    shot(root, "54-query-results-wide" if wide else "53-query-results")
+    if not wide:
+        item = next(item for item, target in page.visible.items() if target == "litware-primary")
+        page.clients.focus(item); page.clients.selection_set(item); page.offer_details()
+        def explain():
+            window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_viewable())
+            shot(window, "55-query-client-details"); window.destroy()
+        root.after(300, explain); page.show_details()  # Waits until explain() closes it.
+    app.session, app.catalog_page.snapshot, app.subscriptions_listed = before; page.update()
 
 
 def fail_github(self, repository, progress=None):
@@ -465,6 +539,9 @@ def main():
     submissions = ReviewHistoryDialog(builder); settle(root, 800); shot(submissions.window, "32-dialog-my-submissions")
     submissions.window.destroy()
 
+    # ---- Query clients: every Azure answer is a sample
+    capture_query(app, shot, data)
+
     # ---- Help, a failed task, and the offer to restore unsaved builder work
     help_window = app.open_help(); shot(help_window, "36-dialog-help"); help_window.destroy()
     raw = "AuthorizationFailed: the client does not have authorization to perform action 'Microsoft.SecurityInsights/alertRules/read'"
@@ -506,6 +583,7 @@ def main():
                              seconds=query_runner.test_window("Scheduled", builder.vars["queryPeriod"].get()),
                              workspace_name=WORKSPACE["workspace_name"]), session, query)
     settle(root, 500); shot(root, "48-builder-test-query-extra-wide")
+    root.geometry("1700x1100+20+10"); settle(root, 500); capture_query(app, shot, data, wide=True)
 
     for timer in root.tk.call("after", "info"):
         root.tk.call("after", "cancel", timer)

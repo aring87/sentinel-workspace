@@ -31,6 +31,7 @@ from .catalog_page import CatalogPage
 from .drift_page import DriftPage
 from .audit_page import AuditPage
 from .onboarding_page import OnboardingPage
+from .query_page import QueryPage
 from .rule_builder_page import RuleBuilderPage
 from . import support_tools as support
 from .support_dialog import CheckDialog
@@ -46,7 +47,7 @@ SETTINGS_KEYS = ("github_owner", "github_repo")
 UPDATE_CHECK_DELAY_MS = 500  # After start: latest.json in the update folder is read on a worker thread.
 
 # Page keys in notebook order, with navigation and header copy.
-PAGES = ("connect", "onboarding", "rules", "builder", "audit")
+PAGES = ("connect", "onboarding", "rules", "builder", "audit", "query")
 NAVIGATION = dict(
     connect=("Connect", "Choose a client and sign in", "connect",
              "Connect", "Sign in with your Microsoft account, then choose the client's workspace."),
@@ -56,6 +57,8 @@ NAVIGATION = dict(
              "Rule builder", "Create or edit a rule and submit it for a teammate's approval."),
     audit=("Audit", "Check a client's workspace", "activity",
            "Audit", "Choose a client and an audit: it reads that client's workspace and changes nothing."),
+    query=("Query clients", "One query, many clients", "search",
+           "Query clients", "Run one read-only KQL query on every client, or only the clients you tick."),
     onboarding=("Onboarding", "Add a client to the library", "cloud",
                 "Onboarding", "Add a client's Sentinel workspace to the rule library: a Lighthouse delegation in "
                 "its tenant and a client-file pull request."))
@@ -468,8 +471,8 @@ class App:
         self.page_contents, self.page_canvases = [], []
         for name in PAGES:
             page = ttk.Frame(self.tabs); self.tabs.add(page, text=NAVIGATION[name][0])
-            if name in ("rules", "audit", "onboarding"):
-                # The rule lists (and the audit's table) fill the window instead of scrolling it: each table
+            if name in ("rules", "audit", "onboarding", "query"):
+                # The rule lists (and the audit's and query's tables) fill the window instead of scrolling it: each table
                 # and detail pane scrolls by itself, so the page has no canvas (None in page_canvases).
                 content = ttk.Frame(page, padding=(kit.space("page"), kit.space("xl"), kit.space("page"), kit.space("lg")))
                 content.pack(fill="both", expand=True)
@@ -492,6 +495,7 @@ class App:
         self.rule_builder = RuleBuilderPage(self, pages["builder"], DATA)
         self.audit_page = AuditPage(self, pages["audit"])  # After the Rules page: it lists the rule library's clients.
         self.onboarding_page = OnboardingPage(self, pages["onboarding"], DATA)  # After Rules too: it marks the library's.
+        self.query_page = QueryPage(self, pages["query"])  # After Rules too: it lists the library's clients.
         # Packed first so they keep their room; Tab reaches them after the page, as they read.
         self.footer_slot.lift(); self.statusbar.lift()
         self.last_page = None
@@ -528,6 +532,8 @@ class App:
             (self.catalog_page.load if self.rule_view.get() == "repository" else self.rules_page.load)()
         elif page == "audit":
             self.audit_page.run()
+        elif page == "query":
+            self.query_page.run()
         elif page == "onboarding":
             self.catalog_page.load()  # Shows which clients the library has, for example after a pull request merges.
         else:
@@ -537,8 +543,8 @@ class App:
         if self.current_page() == "rules":
             page = dict(workspace=self.rules_page, repository=self.catalog_page, drift=self.drift_page)[self.rule_view.get()]
             page.search_entry.focus_set(); page.search_entry.select_range(0, "end")
-        elif self.current_page() in ("audit", "onboarding"):
-            page = self.audit_page if self.current_page() == "audit" else self.onboarding_page
+        elif self.current_page() in ("audit", "onboarding", "query"):
+            page = dict(audit=self.audit_page, onboarding=self.onboarding_page, query=self.query_page)[self.current_page()]
             page.search_entry.focus_set(); page.search_entry.select_range(0, "end")
         elif self.current_page() == "connect":
             self.clientbox.focus_set()
@@ -1175,6 +1181,7 @@ class App:
         if hasattr(self, "drift_page") and self.rule_view.get() == "drift": self.drift_page.update()
         if hasattr(self, "audit_page"): self.audit_page.update()  # It lists the library's clients.
         if hasattr(self, "onboarding_page"): self.onboarding_page.update()  # It marks the clients the library has.
+        if hasattr(self, "query_page"): self.query_page.update()  # It lists the library's clients.
 
     # ------------------------------------------------------------ navigation
     def scroll_into_view(self, widget, only_if_hidden=False):
@@ -1227,6 +1234,7 @@ class App:
             if name == "builder": self.rule_builder.check_github()
         if name == "audit" and hasattr(self, "audit_page"): self.audit_page.opened()
         if name == "onboarding" and hasattr(self, "onboarding_page"): self.onboarding_page.opened()
+        if name == "query" and hasattr(self, "query_page"): self.query_page.opened()
         if getattr(self, "last_page", None) not in (None, name):
             self.focus_page_default(name)
         self.last_page = name
@@ -1238,6 +1246,7 @@ class App:
             elif name == "builder": self.rule_builder.widgets["name"].focus_set()
             elif name == "audit": self.audit_page.client_box.focus_set()
             elif name == "onboarding": self.onboarding_page.search_entry.focus_set()
+            elif name == "query": self.query_page.text.focus_set()
         except (tk.TclError, KeyError, AttributeError):
             pass
 
@@ -1437,7 +1446,7 @@ class App:
     def log(self, message, page=None):
         """Add ``message`` to Session activity on ``page``: by default the page of the task running (or the last
         one), so a task's progress, its worker's output and its error stay with the page that started it. Connect
-        and Onboarding show theirs; Rules, Rule builder and Audit report in their own panes and alerts instead."""
+        and Onboarding show theirs; the other pages report in their own panes and alerts instead."""
         self.events.put(("log", (page or getattr(self, "operation_page", "connect"), str(message))))
 
     def call_soon(self, callback):
@@ -1584,6 +1593,7 @@ class App:
         if hasattr(self, "drift_page"): self.drift_page.sync()
         if hasattr(self, "audit_page"): self.audit_page.sync()
         if hasattr(self, "onboarding_page"): self.onboarding_page.sync()
+        if hasattr(self, "query_page"): self.query_page.sync()
 
     def sync_connection(self):
         """Enable selectors and workspace actions only when there is something to act on."""

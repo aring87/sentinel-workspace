@@ -4,8 +4,8 @@ Open **Sentinel Workspace.exe** (from a copy of the repository, Start-Sentinel.c
 2.76+ must be installed on the PC. GitHub CLI is needed only for the rule library and for
 submitting rules for approval.
 
-The app has five sections in the sidebar: **Connect**, **Onboarding**, **Rules**, **Rule builder** and
-**Audit** (Ctrl+1 to Ctrl+5). The status bar shows the app version,
+The app has six sections in the sidebar: **Connect**, **Onboarding**, **Rules**, **Rule builder**,
+**Audit** and **Query clients** (Ctrl+1 to Ctrl+6). The status bar shows the app version,
 **About Sentinel Workspace** at the foot of the sidebar shows the version, the Python and Tk
 builds (Tk with its patch level, such as 8.6.15) and the app data folder, and a welcome banner
 on Connect points a new analyst at the two things to set up until a client or a rule library
@@ -317,6 +317,38 @@ the machines **Silent Security Events - Agent Online** would alert on. Search th
 name (Ctrl+F), sort it by any column, and **Save CSV…** saves it. Choosing another client or
 audit clears the list until you run it for that one.
 
+## Query clients
+
+**Query clients** runs one KQL query on every client at once, or only on the clients you tick, and
+shows all the rows in one list. It only reads: nothing in any tenant changes.
+
+1. Load the rule library (the clients come from it) and sign in on **Connect** with the account that
+   reaches the clients. You don't connect to each client first.
+2. Write the query. The box colours, checks and completes KQL as the Rule builder's does.
+3. Choose a **Time range** (up to 90 days) and **Rows per client** (up to 5,000). A time filter in the
+   query narrows the range further but can't reach past it.
+4. Tick the clients. Every client starts ticked except those the library has switched off; the box in
+   the heading ticks or clears all of them, and right-clicking one offers **Tick only this client**.
+5. Select **Run on … clients** (F5, or Shift+Enter in the query). Five clients are queried at a time.
+   The **Status** column follows each one, and **Cancel** stops the rest and keeps the rows already in.
+
+**Which clients one sign-in reaches.** The managing tenant's account reaches every client delegated to
+it through Azure Lighthouse. A **GCC High** client is in Azure Government, which that sign-in can't
+reach, so it can't be ticked: run the query in that client's own portal (portal.azure.us). Signed in to
+a single client's tenant, only that client answers and the others say **No access**.
+
+Each row starts with its client. One client failing never stops the others. A banner says which clients
+gave no results, weren't queried, or were cut off at the row limit. The Status column has every client's
+outcome; select a client and choose **Show details** for what to do and Azure's full message. The common
+ones are **No access** (check the Lighthouse delegation), **Table or column missing** (that workspace
+doesn't collect the table), **Timed out** and **Sign in needed**.
+
+Sort the rows by any heading and copy selected ones with Ctrl+C. A very large answer is shown in part,
+with a share for every client, and the line above the list says so. **Save CSV…** saves every row, with
+the client, workspace and status beside it and one line for each client without rows. Text that a
+spreadsheet could run as a formula is escaped with a leading apostrophe. Signing out
+clears the results, and neither they nor the query are kept when the app closes.
+
 ## Onboarding
 
 **Onboarding** adds a client's Sentinel workspace to the rule library: an Azure Lighthouse delegation in the
@@ -479,15 +511,15 @@ folder can't be written (for example under Program Files).
 ## Keyboard shortcuts
 
 - **F1** opens this guide.
-- **Ctrl+1** to **Ctrl+5** open Connect, Onboarding, Rules, Rule builder and Audit.
-- **Ctrl+F** goes to the search box on Rules, Audit and Onboarding, or to the client list on Connect.
+- **Ctrl+1** to **Ctrl+6** open Connect, Onboarding, Rules, Rule builder, Audit and Query clients.
+- **Ctrl+F** goes to the search box on Rules, Audit, Onboarding and Query clients, or to the client list on Connect.
 - **F5** refreshes the current page: subscriptions on Connect, the rules or the library on
   Rules (the workspace rules on Drift), the GitHub sign-in check in the Rule builder, the
-  chosen audit on Audit, and the rule library on Onboarding.
+  chosen audit on Audit, the rule library on Onboarding, and the query on Query clients.
 - **Ctrl+N** starts a new rule, and **Ctrl+S** saves the draft in the Rule builder.
 - **Ctrl+Page Down** and **Ctrl+Page Up** move to the next and previous Rule builder step.
 - In the Query box, **Tab** indents, **Ctrl+Tab** moves on and **Shift+Enter** runs the test
-  query, as in Log Analytics; in other text boxes **Tab** moves on.
+  query (on Query clients, the query), as in Log Analytics; in other text boxes **Tab** moves on.
 - Also in the Query box: **Ctrl+Space** opens the list of completions (**Up**/**Down** choose,
   **Tab** inserts, **Esc** closes), and **Ctrl+.** puts in the suggested spelling at the caret.
 - In the Rules page lists, the arrow keys move the selection and **Enter** opens the selected
