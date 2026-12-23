@@ -33,3 +33,4 @@ else:
     DATA = ROOT / "desktop-data"
 TEMPLATES = ROOT / "templates"
 DOCS = ROOT / "docs"
+HUNTS = ROOT / "hunts"  # Those that come with the app; the analyst's own are in desktop-data/hunts.

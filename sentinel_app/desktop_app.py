@@ -59,8 +59,8 @@ NAVIGATION = dict(
              "Rule builder", "Create or edit a rule and submit it for a teammate's approval."),
     audit=("Audit", "Check a client's workspace", "activity",
            "Audit", "Choose a client and an audit: it reads that client's workspace and changes nothing."),
-    query=("Query clients", "One query, many clients", "search",
-           "Query clients", "Run one read-only KQL query on every client, or only the clients you tick."),
+    query=("Query clients", "Alerts, queries and hunts", "search",
+           "Query clients", "See every client's alerts, then run a hunt or your own read-only query on all the clients you tick."),
     tuning=("Rule tuning", "Count alerts across clients", "shield",
             "Rule tuning", "Run a rule's query in many clients at once and see how many alerts it would have raised."),
     onboarding=("Onboarding", "Add a client to the library", "cloud",
@@ -263,6 +263,7 @@ class App:
         self.signin_window = "your browser"  # Where Microsoft asks the analyst to finish signing in.
         self.auth_recovery_attempts = set()
         self.tuning = None  # The Rule tuning page once it has been opened (tuning_page).
+        self.queries = None  # The Query clients page, likewise (query_page).
         self.support_collecting = False  # Copy support info is running its checks.
         self.build()
         remembered = self.ui_state.get("client")
@@ -450,6 +451,12 @@ class App:
         if self.tuning is None: self.tuning = TuningPage(self, self.page_contents[PAGES.index("tuning")])
         return self.tuning
 
+    @property
+    def query_page(self):
+        """The Query clients page, built the first time it is needed, as Rule tuning is."""
+        if self.queries is None: self.queries = QueryPage(self, self.page_contents[PAGES.index("query")], DATA)
+        return self.queries
+
     def current_page(self):
         return PAGES[self.tabs.index("current")] if hasattr(self, "tabs") else PAGES[0]
 
@@ -506,7 +513,6 @@ class App:
         self.rule_builder = RuleBuilderPage(self, pages["builder"], DATA)
         self.audit_page = AuditPage(self, pages["audit"])  # After the Rules page: it lists the rule library's clients.
         self.onboarding_page = OnboardingPage(self, pages["onboarding"], DATA)  # After Rules too: it marks the library's.
-        self.query_page = QueryPage(self, pages["query"])  # After Rules too: it lists the library's clients.
         # Packed first so they keep their room; Tab reaches them after the page, as they read.
         self.footer_slot.lift(); self.statusbar.lift()
         self.last_page = None
@@ -544,7 +550,7 @@ class App:
         elif page == "audit":
             self.audit_page.run()
         elif page == "query":
-            self.query_page.run()
+            self.query_page.refresh()
         elif page == "tuning":
             self.tuning_page.run()
         elif page == "onboarding":
@@ -557,7 +563,7 @@ class App:
             page = dict(workspace=self.rules_page, repository=self.catalog_page, drift=self.drift_page)[self.rule_view.get()]
             page.search_entry.focus_set(); page.search_entry.select_range(0, "end")
         elif self.current_page() in ("audit", "onboarding", "query"):
-            page = dict(audit=self.audit_page, onboarding=self.onboarding_page, query=self.query_page)[self.current_page()]
+            page = getattr(self, self.current_page() + "_page")
             page.search_entry.focus_set(); page.search_entry.select_range(0, "end")
         elif self.current_page() == "connect":
             self.clientbox.focus_set()
@@ -1207,7 +1213,7 @@ class App:
         if hasattr(self, "drift_page") and self.rule_view.get() == "drift": self.drift_page.update()
         if hasattr(self, "audit_page"): self.audit_page.update()  # It lists the library's clients.
         if hasattr(self, "onboarding_page"): self.onboarding_page.update()  # It marks the clients the library has.
-        if hasattr(self, "query_page"): self.query_page.update()  # It lists the library's clients.
+        if self.queries: self.queries.update()  # It lists the library's clients.
         if self.tuning: self.tuning.update()  # It names clients as the library does.
 
     # ------------------------------------------------------------ navigation
@@ -1261,7 +1267,7 @@ class App:
             if name == "builder": self.rule_builder.check_github()
         if name == "audit" and hasattr(self, "audit_page"): self.audit_page.opened()
         if name == "onboarding" and hasattr(self, "onboarding_page"): self.onboarding_page.opened()
-        if name == "query" and hasattr(self, "query_page"): self.query_page.opened()
+        if name == "query": self.query_page.opened()
         if name == "tuning": self.tuning_page.opened()
         if getattr(self, "last_page", None) not in (None, name):
             self.focus_page_default(name)
@@ -1274,7 +1280,7 @@ class App:
             elif name == "builder": self.rule_builder.widgets["name"].focus_set()
             elif name == "audit": self.audit_page.client_box.focus_set()
             elif name == "onboarding": self.onboarding_page.search_entry.focus_set()
-            elif name == "query": self.query_page.text.focus_set()
+            elif name == "query": self.query_page.focus()
             elif name == "tuning": self.tuning_page.text.focus_set()
         except (tk.TclError, KeyError, AttributeError):
             pass
@@ -1622,7 +1628,7 @@ class App:
         if hasattr(self, "drift_page"): self.drift_page.sync()
         if hasattr(self, "audit_page"): self.audit_page.sync()
         if hasattr(self, "onboarding_page"): self.onboarding_page.sync()
-        if hasattr(self, "query_page"): self.query_page.sync()
+        if self.queries: self.queries.sync()
         if self.tuning: self.tuning.sync()
 
     def sync_connection(self):

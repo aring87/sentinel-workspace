@@ -1,6 +1,6 @@
 """One KQL query against several clients at once: each library target's workspace, queried with the current
-sign-in (Lighthouse reaches every delegated workspace from the managing tenant), as Drift's All clients and
-the Audit page read them. Read-only: the Log Analytics query API is the only thing called.
+sign-in (Lighthouse reaches every delegated workspace from the managing tenant). Read-only: the Log Analytics
+query API is the only thing called, through log_analytics, so a hundred clients don't start Azure CLI a hundred times.
 
 Each workspace is queried by its ID, so nothing switches Azure CLI's current subscription and several run at
 once. A client that fails, or that this sign-in can't reach, keeps its place in the answer with the reason;
@@ -15,12 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 from .audit_evidence import csv_value
 from .auth_recovery import AuthenticationRequired
 from .desktop_backend import Stop, guid, require
-from .query_runner import TIMED_OUT, capped_query, read_result, send_query
-from .signin_process import QueryCancelled
+from .log_analytics import WORKERS, Cancelled, LogAnalytics
+from .query_runner import TIMED_OUT, capped_query, iso_duration, read_result
 
-WORKERS = 5         # Log Analytics runs five queries at a time per user and queues the rest.
-TIMEOUT = 180       # Seconds to wait for one client; Log Analytics itself stops a query after three minutes.
 ROW_LIMITS = (100, 500, 1000, 5000)  # Rows per client to choose from.
+HOUR, DAY = 3600, 86400
+RANGES = {"Last hour": HOUR, "Last 4 hours": 4 * HOUR, "Last 24 hours": DAY, "Last 3 days": 3 * DAY,
+          "Last 7 days": 7 * DAY, "Last 14 days": 14 * DAY, "Last 30 days": 30 * DAY, "Last 90 days": 90 * DAY}
 PUBLIC_CLOUD = "AzureCloud"
 SIGN_IN = "Sign in needed"
 GOVERNMENT = ("You're signed in to Azure Government (GCC High). Querying clients works in Azure public cloud only: sign "
@@ -76,6 +77,22 @@ def roster(snapshot, subscriptions=None):
     return sorted(rows, key=lambda row: row["target"].casefold())
 
 
+def delegated(found, rows):
+    """Rows, as roster's, for the Sentinel workspaces the sign-in reaches (rule_tuning.find_clients) that none of
+    ``rows`` names: clients delegated through Lighthouse that the library doesn't have yet."""
+    known, names, extra = {row["workspace_id"].lower() for row in rows}, {row["target"].casefold() for row in rows}, []
+    for client in found:
+        if not client["sentinel"] or client["workspace_id"].lower() in known: continue
+        name = client["name"]
+        if name.casefold() in names: name += " / " + client["workspace"]  # Two workspaces in one subscription.
+        names.add(name.casefold())
+        extra.append(dict(target=name, client=client["subscription"], workspace=client["workspace"], enabled=True, blocked="",
+                          workspace_id=client["workspace_id"], note="Not in library", why=(
+                              "Your sign-in reaches this Sentinel workspace, but no client file in the rule library names it. "
+                              "It is queried like the others.")))
+    return extra
+
+
 def unread_files(snapshot):
     """The client files the library couldn't read, so whose clients aren't in the list at all."""
     known = {client.get("path") for client in (snapshot or {}).get("clients", [])}
@@ -105,7 +122,7 @@ def problem_of(error):
 def outcome(client, status, label, message="", **found):
     """What came of one client: ``label`` in a few words, ``message`` what to do, ``raw`` Azure's full answer."""
     return dict(dict(client=client, status=status, label=label, message=message, raw="", columns=[], rows=[], more=False,
-                     partial=None, elapsed=0.0), **found)
+                     partial=None, elapsed=0.0, problem=None), **found)
 
 
 def failed(client, error, elapsed=0.0):
@@ -113,7 +130,7 @@ def failed(client, error, elapsed=0.0):
     raw = getattr(error, "raw", None) or str(error) or type(error).__name__
     detail = getattr(error, "detail", None) or (raw.strip().splitlines() or [""])[0]
     message = (advice + " " if advice else "") + ("Log Analytics: " + detail if label != SIGN_IN else "")
-    return outcome(client, FAILED, label, message.strip(), raw=raw, elapsed=elapsed)
+    return outcome(client, FAILED, label, message.strip(), raw=raw, elapsed=elapsed, problem=problem_of(error))
 
 
 def rows_label(result):
@@ -122,13 +139,23 @@ def rows_label(result):
         (", cut off" if result["more"] else "") + (", incomplete" if result["partial"] else "")
 
 
-def query_client(session, client, text, seconds, limit, cancel):
+def service(session, cancel):
+    """The Log Analytics service for one run. A query that got no answer in time isn't asked again: it would only
+    keep the other clients waiting."""
+    logs = LogAnalytics(session, cancel)
+    logs.retry_timeouts = False
+    return logs
+
+
+def query_client(logs, client, text, seconds, limit):
     """One client's outcome: its rows (raw values, at most ``limit``), or why there are none."""
     started = time.monotonic()
     try:
-        response = send_query(session, client["workspace_id"], text, seconds, TIMEOUT, cancel)
-        columns, rows, more, partial = read_result(response, limit, value=lambda value: value)
-    except QueryCancelled:
+        response = logs.query(client["workspace_id"], text, iso_duration(seconds))
+        # No answer at all (None) is a workspace that never received any data.
+        columns, rows, more, partial = ([], [], False, None) if response is None else \
+            read_result(response, limit, value=lambda value: value)
+    except Cancelled:
         return outcome(client, CANCELLED, "Cancelled", "Cancelled before it answered.")
     except Exception as error:  # One client never stops the others.
         return failed(client, error, time.monotonic() - started)
@@ -138,17 +165,9 @@ def query_client(session, client, text, seconds, limit, cancel):
     return result
 
 
-def run(session, clients, query, seconds, limit, cancel=None, progress=None, workers=WORKERS, ask=query_client):
-    """Run ``query`` on every one of ``clients`` (roster rows) over the last ``seconds``, ``workers`` at a time,
-    and return an outcome for each, in the same order. ``progress(target, outcome)`` is called from the worker
-    threads: with None as a client's query is sent, then with what came of it. Setting ``cancel`` stops the
-    queries under way and those still waiting; clients that had answered keep their rows.
-
-    A blocked client is reported, not queried, and a workspace two targets share is queried once."""
-    require(session is not None, "Sign in on Connect first.")
-    text = prepared(query, limit)
-    require(limit in ROW_LIMITS, "Choose one of the row limits.")
-    cancel, progress = cancel or threading.Event(), progress or (lambda target, result: None)
+def split(clients):
+    """(outcomes, clients to query): an outcome by target for each client that isn't queried, being blocked or sharing
+    its workspace with one before it, and the others in order."""
     results, asked = {}, {}
     for client in clients:
         if client["blocked"]:
@@ -160,20 +179,42 @@ def run(session, clients, query, seconds, limit, cancel=None, progress=None, wor
                                                 "once. The rows are under that client.")
         else:
             asked[client["workspace_id"]] = client
-    if asked and not cancel.is_set():
-        require((session.az("cloud", "show") or {}).get("name") == PUBLIC_CLOUD, GOVERNMENT)
+    return results, list(asked.values())
+
+
+def ready(session, logs):
+    """Check the sign-in once, before the first query: raises Stop for Azure Government and AuthenticationRequired
+    when Microsoft wants a fresh sign-in, rather than once for each client."""
+    require((session.az("cloud", "show") or {}).get("name") == PUBLIC_CLOUD, GOVERNMENT)
+    logs.access()
+
+
+def run(session, clients, query, seconds, limit, cancel=None, progress=None, workers=WORKERS):
+    """Run ``query`` on every one of ``clients`` (roster rows) over the last ``seconds``, ``workers`` at a time,
+    and return an outcome for each, in the same order. ``progress(target, outcome)`` is called from the worker
+    threads: with None as a client's query is sent, then with what came of it. Setting ``cancel`` stops the
+    queries under way and those still waiting; clients that had answered keep their rows.
+
+    A blocked client is reported, not queried, and a workspace two targets share is queried once."""
+    require(session is not None, "Sign in on Connect first.")
+    text = prepared(query, limit)
+    require(limit in ROW_LIMITS, "Choose one of the row limits.")
+    cancel, progress = cancel or threading.Event(), progress or (lambda target, result: None)
+    results, asked = split(clients)
+    logs = service(session, cancel)
+    if asked and not cancel.is_set(): ready(session, logs)
 
     def one(client):
         if cancel.is_set():
             result = outcome(client, CANCELLED, "Cancelled", "Cancelled before its query was sent.")
         else:
             progress(client["target"], None)
-            result = ask(session, client, text, seconds, limit, cancel)
+            result = query_client(logs, client, text, seconds, limit)
         progress(client["target"], result)
         return result
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for client, result in zip(asked.values(), pool.map(one, asked.values())): results[client["target"]] = result
+        for client, result in zip(asked, pool.map(one, asked)): results[client["target"]] = result
     return [results[client["target"]] for client in clients]
 
 

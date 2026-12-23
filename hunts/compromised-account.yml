@@ -1,0 +1,115 @@
+name: Compromised account
+description: >-
+  What accounts did: where they signed in from, changes to their MFA, app consents, mailbox rules, file
+  downloads, email sent and Azure changes. The results show activity to review, not proof of compromise.
+lookback: 14d
+alerts: [sign-in, signin, logon, login, password, brute, impossible travel, atypical travel, unfamiliar, anonymous, leaked, token,
+         compromised, risky user, account]
+inputs:
+  accounts:
+    label: Accounts
+    type: user_list
+    required: true
+    hint: user@company.com
+queries:
+  - name: Sign-ins by address and country
+    description: Look for countries, addresses and apps the person doesn't use.
+    techniques: [T1078.004]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts)
+      | summarize Successful = countif(ResultType == "0"), Failed = countif(ResultType != "0"),
+          FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Apps = make_set(AppDisplayName, 15)
+          by UserPrincipalName, IPAddress, Location
+      | sort by FirstSeen desc
+
+  - name: Wrong passwords and lockouts
+    description: Many addresses, or a success from the same address afterwards, point to guessing.
+    techniques: [T1110]
+    tables: [SigninLogs, AADNonInteractiveUserSignInLogs]
+    query: |
+      union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+      | where UserPrincipalName in~ (accounts) and ResultType in ("50126", "50053", "50055", "50056")
+      | summarize Failures = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by UserPrincipalName, IPAddress, Location, ResultType, ResultDescription
+      | sort by Failures desc
+
+  - name: MFA and password changes
+    description: A new authentication method keeps an attacker in after a password reset.
+    techniques: [T1098.005, T1556.006]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | where OperationName has_any ("security info", "StrongAuthentication", "password", "Register device", "Add registered")
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts) or tostring(TargetResources) has_any (accounts)
+      | project TimeGenerated, OperationName, Result, ResultReason, Actor, ActorIP, TargetResources
+      | sort by TimeGenerated desc
+
+  - name: App consents
+    description: Apps the accounts allowed to use their data.
+    techniques: [T1528]
+    tables: [AuditLogs]
+    query: |
+      AuditLogs
+      | where OperationName has_any ("Consent to application", "delegated permission grant", "app role assignment grant to user")
+      | extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIP = tostring(InitiatedBy.user.ipAddress)
+      | where Actor in~ (accounts) or tostring(TargetResources) has_any (accounts)
+      | project TimeGenerated, OperationName, Result, Actor, ActorIP, App = tostring(TargetResources[0].displayName),
+          TargetResources
+      | sort by TimeGenerated desc
+
+  - name: Mailbox rules and settings
+    description: New or changed inbox rules, forwarding and mailbox permissions.
+    techniques: [T1564.008, T1114.003]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts)
+      | where Operation in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules", "Set-Mailbox", "Add-MailboxPermission")
+      | project TimeGenerated, UserId, Operation, ResultStatus, ClientIP, Parameters
+      | sort by TimeGenerated desc
+
+  - name: File downloads by hour
+    description: An hour far above the others may be data being taken.
+    techniques: [T1530]
+    tables: [OfficeActivity]
+    query: |
+      OfficeActivity
+      | where UserId in~ (accounts) and Operation in~ ("FileDownloaded", "FileSyncDownloadedFull")
+      | summarize Downloads = count(), Files = dcount(OfficeObjectId), Sites = make_set(Site_Url, 5)
+          by Hour = bin(TimeGenerated, 1h), UserId, ClientIP
+      | sort by Downloads desc
+
+  - name: Email sent by day
+    description: A sudden jump, mostly outside the company, may be phishing sent from the account.
+    techniques: [T1534]
+    tables: [EmailEvents]
+    query: |
+      EmailEvents
+      | where SenderFromAddress in~ (accounts)
+      | summarize Messages = count(), Recipients = dcount(RecipientEmailAddress), Subjects = make_set(Subject, 10)
+          by Day = bin(TimeGenerated, 1d), SenderFromAddress, EmailDirection
+      | sort by Day desc
+
+  - name: Azure changes
+    description: Azure management operations by the accounts.
+    techniques: [T1578]
+    tables: [AzureActivity]
+    query: |
+      AzureActivity
+      | where Caller in~ (accounts)
+      | summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by Caller, OperationNameValue, ActivityStatusValue, CallerIpAddress, ResourceGroup
+      | sort by LastSeen desc
+
+  - name: Alerts that name the accounts
+    description: Alerts from every product connected to the workspace.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where Entities has_any (accounts) or CompromisedEntity in~ (accounts)
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, Description, CompromisedEntity) by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description
+      | sort by TimeGenerated desc

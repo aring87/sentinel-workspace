@@ -9,7 +9,7 @@ py scripts\make_build_assets.py || goto failed
 py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Sentinel Workspace" ^
   --icon assets\sentinel-workspace.ico --version-file assets\version-info.txt ^
   --paths . --collect-submodules sentinel_app ^
-  --add-data "docs;docs" --add-data "templates;templates" --add-data "LICENSE;." ^
+  --add-data "docs;docs" --add-data "templates;templates" --add-data "hunts;hunts" --add-data "LICENSE;." ^
   --add-data "assets/kql-parser;assets/kql-parser" --noupx ^
   scripts\sentinel_exe.py || goto failed
 echo.

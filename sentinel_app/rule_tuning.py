@@ -15,28 +15,19 @@ import csv
 import json
 import re
 import threading
-import time
 import uuid
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
 
 from . import kql_check
+from . import log_analytics
 from . import query_runner as runner
-from .audit_evidence import ARM, LOGS
+from .audit_evidence import ARM
 from .desktop_backend import Stop, guid, require
-from .tenant_access import NoRedirect
+from .log_analytics import RATE, RATE_SECONDS, WORKERS, Cancelled, Pace  # noqa: F401 (tuning_page reads some of them here)
 
-# Log Analytics' limits for one user: 5 queries at once and 200 in 30 seconds, across every workspace.
-WORKERS = 5
-RATE, RATE_SECONDS = 180, 30  # A little under the limit: the analyst may have the portal open too.
 MAX_QUERIES = 6000            # One test. At the rate above that is at least 17 minutes.
-TIMEOUT = 180                 # Seconds Log Analytics may take over one query.
-RETRIES = 4                   # Tries again after "too many requests" or a passing server fault.
 GIVE_UP = 5                   # Failed runs in a row after which a client's remaining runs are skipped.
 MIN_FREQUENCY, MAX_SCHEDULE = 300, 14 * 86400  # Sentinel's own limits for a scheduled rule.
 MAX_ALERTS_PER_RUN = 150      # Sentinel's cap when each result raises an alert.
@@ -51,10 +42,6 @@ SENTINEL = ("resources | where type =~ 'microsoft.operationsmanagement/solutions
 OPERATORS = {"GreaterThan": lambda count, limit: count > limit, "LessThan": lambda count, limit: count < limit,
              "Equal": lambda count, limit: count == limit, "NotEqual": lambda count, limit: count != limit}
 DONE, STOPPED = "Done", "Stopped"
-
-
-class Cancelled(Exception):
-    """The analyst stopped the test."""
 
 
 # ------------------------------------------------------------------ clients
@@ -155,89 +142,8 @@ def schedule(period, frequency, lookback, end):
 
 
 # ------------------------------------------------------------------ Log Analytics
-class Pace:
-    """Lets at most RATE queries start in any RATE_SECONDS, and none while Log Analytics has asked for a pause."""
-
-    def __init__(self, rate=RATE, seconds=RATE_SECONDS, clock=time.monotonic):
-        self.rate, self.seconds, self.clock = rate, seconds, clock
-        self.started, self.resume, self.lock = deque(), 0, threading.Lock()
-
-    def delay(self):
-        """Seconds to wait before trying again; 0 takes a place now."""
-        with self.lock:
-            now = self.clock()
-            if now < self.resume: return self.resume - now
-            while self.started and now - self.started[0] >= self.seconds: self.started.popleft()
-            if len(self.started) >= self.rate: return self.seconds - (now - self.started[0])
-            self.started.append(now)
-            return 0
-
-    def pause(self, seconds):
-        with self.lock: self.resume = max(self.resume, self.clock() + seconds)
-
-    def wait(self, cancel):
-        while True:
-            if cancel.is_set(): raise Cancelled()
-            seconds = self.delay()
-            if not seconds: return
-            cancel.wait(min(seconds, 1))
-
-
-def post(url, token, payload, timeout):
-    """(HTTP status, headers, body text) of one query. Starting Azure CLI for each of a thousand queries would take
-    longer than the queries, so they go straight to Log Analytics with the CLI session's token."""
-    request = Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
-                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
-                               "Prefer": f"wait={timeout}"})
-    try:
-        with build_opener(NoRedirect).open(request, timeout=timeout + 15) as response:
-            return response.status, response.headers, response.read().decode("utf-8", "replace")
-    except HTTPError as error:
-        return error.code, error.headers, error.read().decode("utf-8", "replace")
-
-
-class LogAnalytics:
-    """Queries any workspace the sign-in reaches. The access token stays in memory, for this one test."""
-
-    def __init__(self, session, cancel=None, pace=None, send=post):
-        self.session, self.cancel = session, cancel or threading.Event()
-        self.pace, self.send = pace or Pace(), send
-        self.token, self.lock = None, threading.Lock()
-
-    def access(self, refused=None):
-        """The token, asked for once and again only when Log Analytics ``refused`` the one held."""
-        with self.lock:
-            if self.token is None or self.token == refused:
-                answer = self.session.az("account", "get-access-token", "--resource", LOGS) or {}
-                require(answer.get("accessToken"), "Azure returned no access token for Log Analytics. Sign in again.")
-                self.token = answer["accessToken"]
-            return self.token
-
-    def query(self, workspace_id, text, timespan, timeout=TIMEOUT):
-        """The API's JSON answer, None when the workspace has no data at all (HTTP 204). Raises QueryFailed with
-        Log Analytics' reason, or Cancelled."""
-        url = LOGS + "/v1/workspaces/" + guid(workspace_id, "workspace ID") + "/query"
-        payload, refused = {"query": text, "timespan": timespan}, None
-        for attempt in range(RETRIES + 1):
-            self.pace.wait(self.cancel)
-            token = self.access(refused)
-            try: status, headers, body = self.send(url, token, payload, timeout)
-            except (TimeoutError, URLError, HTTPException, OSError) as error:
-                status, headers, body = 0, {}, "No answer from Log Analytics: " + str(getattr(error, "reason", error))
-            if status == 204: return None
-            if status == 200:
-                try: return json.loads(body)
-                except ValueError: raise Stop("Log Analytics returned an answer that couldn't be read.") from None
-            if status == 401 and refused is None: refused = token; continue
-            if status in (0, 429, 500, 502, 503) and attempt < RETRIES:
-                try: wait = float((headers or {}).get("Retry-After") or 0)
-                except ValueError: wait = 0
-                wait = min(max(wait, 5 * (attempt + 1)), 60)
-                if status == 429: self.pace.pause(wait)
-                else: self.cancel.wait(wait)
-                continue
-            break
-        raise runner.failure(body or f"Log Analytics answered with HTTP {status}.")
+class LogAnalytics(log_analytics.LogAnalytics):
+    """The shared query service, asked for one past run of a rule at a time."""
 
     def count(self, workspace_id, query, window):
         """How many results ``query`` returned for the run whose Look back is ``window``."""

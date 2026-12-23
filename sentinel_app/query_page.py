@@ -1,5 +1,6 @@
-"""Query clients: one read-only KQL query against every client in the rule library, or the clients ticked, with
-the rows of all of them in one list (client_query does the work)."""
+"""Query clients: every client's alerts, to start from (alerts_page); one read-only KQL query against every client in the rule library, or the clients ticked, with
+the rows of all of them in one list (client_query does the work); or a hunt, a saved set of queries (hunt_page).
+All share the client list, Run and Cancel."""
 from datetime import datetime
 from pathlib import Path
 import threading
@@ -11,20 +12,20 @@ from . import client_query as fleet
 from . import kql_check
 from . import kql_parser
 from . import query_runner
+from . import result_table
+from . import rule_tuning
 from . import ui_kit as kit
+from .alerts_page import AlertsView
 from .assignment_dialog import ClientPicker
-from .client_query import CANCELLED, FAILED, OK, ROW_LIMITS, SKIPPED
+from .client_query import CANCELLED, FAILED, OK, RANGES, ROW_LIMITS, SKIPPED
 from .desktop_theme import COLORS, FONTS, TONES, px
 from .gov_onboarding import GOV_CLOUD
+from .hunt_page import HuntView
 from .kql_editor import KqlEditor, fix_label
-from .rule_builder_page import KQL_DELAY, column_widths, elapsed_text, last_period, plural
+from .rule_builder_page import KQL_DELAY, elapsed_text, last_period, plural
 
-HOUR, DAY = 3600, 86400
-RANGES = {"Last hour": HOUR, "Last 4 hours": 4 * HOUR, "Last 24 hours": DAY, "Last 3 days": 3 * DAY,
-          "Last 7 days": 7 * DAY, "Last 14 days": 14 * DAY, "Last 30 days": 30 * DAY, "Last 90 days": 90 * DAY}
 DEFAULT_RANGE, DEFAULT_LIMIT = "Last 24 hours", 100
 MAX_CELLS, MIN_ROWS = 40000, 200  # What the list draws at once, so a big answer doesn't freeze the window.
-WIDTH_ROWS = 60    # Rows measured for the starting column widths.
 NAMED = 3          # Clients the banner names of each kind; the client list beside it always has every one.
 CHECK_LINE = "The query is checked as you type. Shift+Enter runs it."
 CLIENT_COLUMNS = (("target", "Client", 130, True), ("status", "Status", 110, True))
@@ -58,9 +59,10 @@ def problems_text(outcomes, limit):
 class QueryPage(ClientPicker):
     locked = False  # ClientPicker: the ticks can change whenever no task runs.
 
-    def __init__(self, app, parent):
+    def __init__(self, app, parent, data_dir):
         self.app = app
         self.roster, self.selected, self.known = [], set(), set()  # known: those that started ticked.
+        self.found, self.looked, self.unsure = [], None, False  # Workspaces the sign-in reaches; the session asked; it failed.
         self.states = {}       # Target -> 'Waiting', 'Running…' or its outcome, for the run on show.
         self.visible = {}      # Row in the client list -> target.
         self.outcomes = None   # The last run's, and dict(session, seconds, limit, stamp, took) about it.
@@ -70,17 +72,27 @@ class QueryPage(ClientPicker):
         self.frame = self.tree = None
         # The query over its results, with the clients beside both: the list keeps its height in a short window.
         parent.columnconfigure(0, weight=1); parent.columnconfigure(1, minsize=px(CLIENTS_WIDTH))
-        parent.rowconfigure(0, weight=2, uniform="query"); parent.rowconfigure(1, weight=3, uniform="query")
+        parent.rowconfigure(1, weight=2, uniform="query"); parent.rowconfigure(2, weight=3, uniform="query")
+        self.mode = tk.StringVar(value="alerts")
+        kit.Segmented(parent, self.mode, (("alerts", "Alerts"), ("query", "One query"), ("hunt", "Hunt")), enabled=lambda: not app.busy,
+                      compact=True).grid(row=0, column=0, sticky="w", pady=(0, px(8)))
         self.build_query(parent)
+        self.hunt = HuntView(self, parent, data_dir)
+        self.alerts = AlertsView(self, parent)
         self.build_clients(parent)
         self.build_results(parent)
+        for card, row in ((self.query_card, 1), (self.hunt.form, 1), (self.card, 2), (self.hunt.card, 2)):
+            card.frame.grid(row=row, column=0, sticky="nsew", padx=(0, px(12)), pady=(0, px(12) if row == 1 else 0))
+            if card is not self.hunt.form: card.frame.pack_propagate(False)  # The window decides how tall each is.
+        self.alerts.card.frame.grid(row=1, column=0, rowspan=2, sticky="nsew", padx=(0, px(12))); self.alerts.card.frame.pack_propagate(False)
+        self.mode.trace_add("write", lambda *args: self.switch())
+        self.show_mode()
         parent.bind("<Destroy>", self.destroyed, add="+")
         self.update()
 
     # ------------------------------------------------------------- layout
     def build_query(self, parent):
-        card = kit.Card(parent, padding=14)
-        card.frame.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)), pady=(0, px(12)))
+        card = self.query_card = kit.Card(parent, padding=14)
         body = card.body
         # Packed first, so these rows keep their room in a short window.
         bar = ttk.Frame(body, style="Card.TFrame"); bar.pack(side="bottom", fill="x", pady=(px(8), 0))
@@ -112,7 +124,7 @@ class QueryPage(ClientPicker):
 
     def build_clients(self, parent):
         card = kit.Card(parent, padding=14)
-        card.frame.grid(row=0, column=1, rowspan=2, sticky="nsew")
+        card.frame.grid(row=0, column=1, rowspan=3, sticky="nsew")
         card.frame.pack_propagate(False); card.frame.configure(width=px(CLIENTS_WIDTH))
         body = card.body
         bar = ttk.Frame(body, style="Card.TFrame"); bar.pack(side="bottom", fill="x", pady=(px(10), 0))
@@ -138,28 +150,89 @@ class QueryPage(ClientPicker):
         self.search.trace_add("write", self.filter)
         self.run_button = ttk.Button(bar, text="Run query", command=self.run, style="Primary.TButton")
         self.run_button.pack(side="right", fill="x", expand=True)
-        kit.tooltip(self.run_button, "Run the query on the ticked clients (F5, or Shift+Enter in the query)")
+        kit.tooltip(self.run_button, "")
         self.cancel_button = ttk.Button(bar, text="Cancel", command=self.stop, style="Secondary.TButton")  # Packed while it runs.
         foot.lift(); bar.lift()
 
     def build_results(self, parent):
         card = self.card = kit.Card(parent, "Results", SUBTITLE, padding=14)
-        card.frame.grid(row=1, column=0, sticky="nsew", padx=(0, px(12)))
         self.summary = card.subtitle_var
         self.save_button = ttk.Button(card.actions, text="Save CSV…", command=self.save, style="Secondary.TButton")
         self.save_button.pack(side="right")
         kit.tooltip(self.save_button, "Save every row with its client, and a line for each client without rows")
+        self.tick_button = ttk.Button(card.actions, text="Tick clients with rows", style="Secondary.TButton",
+                                      command=lambda: self.tick(self.with_rows()))
+        self.tick_button.pack(side="right", padx=(0, px(8)))
+        kit.tooltip(self.tick_button, "Tick only the clients that returned rows, for the next query or hunt")
         self.notice = tk.StringVar()
         self.banner = kit.Banner(card.body, self.notice, tone="warning")  # Packed when there is something to say.
         self.show_table([], [])
+
+    # ------------------------------------------------------------- alerts, one query or a hunt
+    def hunting(self):
+        return self.mode.get() == "hunt"
+
+    def show_mode(self):
+        for card, mode in ((self.query_card, "query"), (self.card, "query"), (self.hunt.form, "hunt"), (self.hunt.card, "hunt"),
+                           (self.alerts.card, "alerts")):
+            card.frame.grid() if mode == self.mode.get() else card.frame.grid_remove()
+        self.share_height()
+
+    def share_height(self):
+        """The query and its results share the page; a hunt's form is only as tall as what there is to fill in."""
+        page, hunting = self.query_card.frame.master, self.hunting()
+        self.run_button.tooltip_text = {"alerts": "Run the hunt on the ticked clients, with what the alert names",
+                                        "hunt": "Run the hunt on the ticked clients (F5)"}.get(
+            self.mode.get(), "Run the query on the ticked clients (F5, or Shift+Enter in the query)")
+        page.rowconfigure(1, weight=0 if hunting else 2, uniform="" if hunting else "query")
+        page.rowconfigure(2, weight=3, uniform="" if hunting else "query")
+
+    def switch(self):
+        """Each side keeps its own query, results and client statuses; the ticks are shared."""
+        self.show_mode(); self.load_hunts()
+        self.render_clients(); self.sync(); self.focus()
+
+    def load_hunts(self):
+        if self.mode.get() == "query": return
+        self.hunt.load()
+        if self.on_alerts(): self.alerts.list_hunts()
+
+    def on_alerts(self):
+        return self.mode.get() == "alerts"
+
+    def focus(self):
+        self.hunt.focus() if self.hunting() else self.alerts.focus() if self.on_alerts() else self.text.focus_set()
+
+    def refresh(self):
+        """F5: read the alerts again, or run what is on show."""
+        self.alerts.load() if self.on_alerts() else self.run()
+
+    def with_rows(self):
+        return {result["client"]["target"] for result in self.outcomes or () if result["rows"]}
+
+    def tick(self, targets):
+        """Tick only these clients, so what is run next goes to all of them together."""
+        self.selected = {target for target in targets if target in self.targets and self.selectable(target)}
+        self.search.set(""); self.render_clients(); self.sync()
+        self.app.flash(f"{plural(len(self.selected), 'client')} ticked. The next query or hunt runs on them.")
+
+    def take_query(self, query, seconds):
+        kit.set_text(self.text, query)
+        self.range.set(next((label for label, value in RANGES.items() if value == seconds), DEFAULT_RANGE))
+        self.mode.set("query")
+
+    def sign_in_action(self, error):
+        return ("Go to Connect", lambda: self.app.show_page("connect")) if fleet.problem_of(error) == fleet.SIGN_IN else None
 
     # ------------------------------------------------------------- state
     def opened(self):
         """The page was chosen: read the saved GitHub library if none is loaded, then list its clients."""
         library = self.app.catalog_page
+        if self.unsure: self.looked = None  # Opening the page again tries again.
         if library.snapshot is None and not library.error.get() and not self.app.busy and not library.loading:
             self.app.root.after_idle(library.auto_load)
         self.editor.set_theme(self.app.ui_state.get("kql_theme"))  # It may have been changed in the Rule builder.
+        self.load_hunts()
         self.update()
 
     def update(self):
@@ -167,9 +240,12 @@ class QueryPage(ClientPicker):
         to query, starts ticked unless the library has it switched off; the others keep their tick or lack of one."""
         app, snapshot = self.app, self.app.catalog_page.snapshot
         listed = [row["id"] for row in app.subscriptions] if app.session is not None and app.subscriptions_listed else None
+        if self.looked is not app.session: self.found, self.looked, self.unsure = [], None, False
         self.roster = fleet.roster(snapshot, listed)
+        if not app.catalog_page.loading:  # Until it is read, every client would look like one it doesn't have.
+            self.roster = sorted(self.roster + fleet.delegated(self.found, self.roster), key=lambda row: row["target"].casefold())
         self.targets = {row["target"]: row for row in self.roster}
-        if snapshot is not None:  # Between two reads of the library the choice waits.
+        if snapshot is not None or self.roster:  # Between two reads of the library the choice waits.
             usual = {row["target"] for row in self.roster if row["enabled"] and not row["blocked"]}
             self.selected = {target for target in self.selected | (usual - self.known)
                              if target in self.targets and self.selectable(target)}
@@ -177,11 +253,31 @@ class QueryPage(ClientPicker):
         if self.outcomes is not None and self.ran["session"] is not app.session: self.clear_results()  # Signed out.
         self.render_clients(); self.sync()
 
+    def look(self):
+        """Once for each sign-in: find the workspaces Lighthouse delegates, for clients the library doesn't have. Then
+        read the alerts, if they are on show."""
+        app = self.app
+        if self.looked is app.session and self.on_alerts() and not app.busy and app.current_page() == "query": self.alerts.load_once(); return
+        if app.busy or self.looked is app.session or app.current_page() != "query" or app.catalog_page.loading or \
+                not app.signed_in() or getattr(app.session, "cloud", None) == GOV_CLOUD: return
+        session = self.looked = app.session
+        subscriptions, snapshot = list(app.subscriptions), app.catalog_page.snapshot
+
+        def task():  # The library's clients can be queried whatever comes of this.
+            try: return rule_tuning.find_clients(session, subscriptions or session.refresh_subscriptions(), snapshot)
+            except (RuntimeError, OSError, ValueError): return None  # Azure's refusals (Stop), the network, a garbled answer.
+
+        def done(found):
+            if app.session is not session: return
+            self.found, self.unsure = found or [], found is None
+            self.update()
+        app.work("Finding every client your sign-in reaches…", task, done, page="query")
+
     def blocker(self):
         """Why no query can run yet, as (message, action, busy), or None."""
         app, library = self.app, self.app.catalog_page
         if library.loading: return ("Reading the rule library…", None, True)
-        if library.snapshot is None:
+        if library.snapshot is None and not self.found:
             if library.error.get():
                 return ("The rule library couldn't be read. Open the Rule library to see why.",
                         ("Open Rule library", lambda: (app.show_page("rules"), app.rule_view.set("repository"))), False)
@@ -201,10 +297,16 @@ class QueryPage(ClientPicker):
     def sync(self):
         if self.outcomes is not None and self.ran["session"] is not self.app.session: self.clear_results()
         idle, problem, count = not self.app.busy, self.blocker(), len(self.selected)
-        self.run_button.configure(text=f"Run on {plural(count, 'client')}" if count and not problem else "Run query",
-                                  state="normal" if idle and not problem and count else "disabled")
+        query = self.mode.get() == "query"
+        ready = query or (self.hunt.hunt if self.hunting() else self.alerts.chosen and self.alerts.hunt())
+        self.run_button.configure(text=f"{'Run' if query else 'Run hunt'} on {plural(count, 'client')}"
+                                  if count and not problem and (ready or self.hunting()) else "Run query" if query else "Run hunt",
+                                  state="normal" if idle and not problem and count and ready else "disabled")
+        self.hunt.sync(); self.alerts.sync()
+        self.app.root.after_idle(self.look)
         for box in self.boxes: box.configure(state="readonly" if idle else "disabled")
         self.save_button.configure(state="normal" if idle and self.outcomes else "disabled")
+        self.tick_button.configure(state="normal" if idle and self.with_rows() else "disabled")
         if self.running() and not self.cancel_button.winfo_manager():
             self.cancel_button.configure(text="Cancel", state="normal")
             self.cancel_button.pack(side="right", padx=(0, px(8)))
@@ -255,11 +357,18 @@ class QueryPage(ClientPicker):
         unread = len(fleet.unread_files(self.app.catalog_page.snapshot))
         return f"{len(self.selected)} of {len(self.roster)} ticked" + (f" · {hidden} hidden by search" if hidden else "") + \
             (f" · {blocked} can't be queried" if blocked else "") + \
+            (" · couldn't check Lighthouse for clients missing from the library" if self.unsure else "") + \
             (f" · {plural(unread, 'client file')} unreadable (see Library issues)" if unread else "")
 
     def status(self, row):
         """(text, tag) for a client's Status cell: how the run on show went, else what to know before one."""
-        state = self.states.get(row["target"])
+        if self.hunting():
+            found = self.hunt.client_status(row["target"])
+            if found: return found
+        if self.on_alerts():
+            found = self.alerts.client_status(row["target"])
+            if found: return found
+        state = self.states.get(row["target"]) if self.mode.get() == "query" else None
         if isinstance(state, str): return state, ""
         if state is not None:
             return state["label"], dict([(FAILED, "danger"), (SKIPPED, "muted"), (CANCELLED, "muted")]).get(state["status"], "")
@@ -272,7 +381,9 @@ class QueryPage(ClientPicker):
         focus = self.visible.get(self.clients.focus())
         self.clients.delete(*self.clients.get_children()); self.visible = {}
         term = self.search.get().strip().casefold()
-        for index, row in enumerate(self.roster):
+        rows = list(enumerate(self.roster))
+        if self.on_alerts(): rows.sort(key=lambda pair: self.alerts.order(pair[1]["target"]))
+        for index, row in rows:
             if term and term not in " ".join((row["target"], row["client"], row["workspace"])).casefold(): continue
             text, tag = self.status(row)
             self.visible[str(index)] = row["target"]
@@ -296,8 +407,10 @@ class QueryPage(ClientPicker):
 
     def details(self, target):
         """(heading, what to do, Azure's full answer) for a client with something to explain, or None."""
-        row, state = self.targets.get(target), self.states.get(target)
+        row, state = self.targets.get(target), self.states.get(target) if self.mode.get() == "query" else None
         if row is None: return None
+        if self.hunting() and (found := self.hunt.details(target)): return found
+        if self.on_alerts() and (found := self.alerts.details(target)): return found
         if isinstance(state, dict) and state["status"] != OK: return state["label"], state["message"], state["raw"]
         if isinstance(state, dict) and state["partial"]:
             return state["label"], "Log Analytics returned only part of the answer: " + state["partial"], ""
@@ -306,7 +419,7 @@ class QueryPage(ClientPicker):
                                     "query, or raise Rows per client, then run it again."), ""
         if row["blocked"]: return row["blocked"], row["why"], ""
         if row["note"]:
-            return (row["note"], "The client's subscription isn't in the list this sign-in sees. The query is "
+            return (row["note"], row["why"] or "The client's subscription isn't in the list this sign-in sees. The query is "
                     "still tried. If it fails, check the client's Lighthouse delegation, or select Refresh beside "
                     "Subscription on Connect.", "")
         return None
@@ -346,6 +459,8 @@ class QueryPage(ClientPicker):
 
     def run(self):
         if self.app.busy or self.blocker() or not self.selected: return
+        if self.on_alerts(): self.alerts.run_hunt(); return
+        if self.hunting(): self.hunt.run(); return
         query = self.text.get("1.0", "end-1c")
         try:
             fleet.prepared(query, DEFAULT_LIMIT)  # An empty query or a dangling | is explained without asking Azure.
@@ -375,7 +490,7 @@ class QueryPage(ClientPicker):
             if self.app.session is not session: self.states = {}; self.update(); return
             if error is not None:
                 self.states = {}; self.render_clients(); self.sync()
-                self.say("The query didn't run. " + str(error), "danger"); return
+                self.say("The query didn't run. " + str(error), "danger", self.sign_in_action(error)); return
             self.ran = dict(session=session, seconds=seconds, limit=limit, stamp=datetime.now(),
                             took=time.monotonic() - started, cancelled=cancel.is_set())
             self.show(outcomes)
@@ -397,7 +512,10 @@ class QueryPage(ClientPicker):
         if not self.running(): return
         self.cancel.set()
         self.cancel_button.configure(text="Cancelling…", state="disabled")
-        self.results_empty.show("Cancelling…", busy=True); self.app.status.set("Cancelling the queries…")
+        self.app.status.set("Cancelling the queries…")
+        if self.hunting(): self.hunt.progress_text(self.cancel)
+        elif self.on_alerts(): self.alerts.progress_text(self.cancel)
+        else: self.results_empty.show("Cancelling…", busy=True)
 
     def destroyed(self, event):
         """The window closed: stop the queries, so their processes don't outlive it."""
@@ -418,31 +536,14 @@ class QueryPage(ClientPicker):
     def show_table(self, headings, rows):
         """A new list for these columns (every query has its own), each row led by its client."""
         if self.frame is not None: self.frame.destroy()
-        columns = [("client", "Client", 150, False)] + [(f"c{index}", name, 120, index == len(headings) - 1)
-                                                         for index, name in enumerate(headings)]
-        self.frame, self.tree, self.results_empty = kit.table(self.card.body, columns, height=4, icon="search", sort=True,
-                                                              selectmode="extended")
-        self.results_empty.line.configure(width=px(240))  # Clear of the borders in the narrowest window.
+        self.frame, self.tree, self.results_empty = result_table.build(self.card.body, headings, rows)
         self.frame.pack(fill="both", expand=True)
-        if headings:
-            names = ["Client"] + headings
-            for (key, *_), width in zip(columns, column_widths(self.tree, names, rows[::max(1, len(rows) // WIDTH_ROWS)])):
-                self.tree.column(key, width=width)
-        for values in rows: self.tree.insert("", "end", values=values)
-        if rows: self.results_empty.hide()
 
     def show(self, outcomes):
         """The rows of every client that answered, in one list, and a banner naming each that didn't."""
         self.outcomes = outcomes
         self.states = {result["client"]["target"]: result for result in outcomes}
-        names, headings = fleet.combine(outcomes)
-        counts = [len(result["rows"]) for result in outcomes]
-        total, room = sum(counts), max(MIN_ROWS, MAX_CELLS // (len(names) + 1))
-        rows = []
-        for result, count in zip(outcomes, fleet.shares(counts, room)):
-            part = dict(result, rows=result["rows"][:count])
-            rows += [[result["client"]["target"]] + [query_runner.cell(value) for value in row]
-                     for row in fleet.aligned(part, names)]
+        headings, rows, total = result_table.combined(outcomes, MAX_CELLS, MIN_ROWS)
         self.show_table(headings, rows)
         answered = [result for result in outcomes if result["status"] == OK]
         period = last_period(self.ran["seconds"])

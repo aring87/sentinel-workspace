@@ -1,0 +1,66 @@
+name: Same alert across clients
+description: >-
+  Start here when several clients raise the same alert. Shows which clients have it, how often, and the
+  accounts, addresses, devices and files it names. Then tick the clients with hits and query them together.
+lookback: 7d
+inputs:
+  alert:
+    label: Alert name
+    type: text
+    required: true
+    hint: Part of the name is enough
+queries:
+  - name: Alerts
+    description: Each alert once, at its latest state.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where AlertName contains alert or DisplayName contains alert
+      | summarize arg_max(TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description, Tactics)
+          by SystemAlertId
+      | project TimeGenerated, AlertName, AlertSeverity, ProductName, Status, CompromisedEntity, Description, Tactics, SystemAlertId
+      | sort by TimeGenerated desc
+
+  - name: Accounts, addresses, devices and files
+    description: What the alerts name. The same address or file at several clients points to one campaign.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where AlertName contains alert or DisplayName contains alert
+      | summarize arg_max(TimeGenerated, AlertName, Entities) by SystemAlertId
+      | mv-expand Entity = parse_json(Entities)
+      | extend Kind = tostring(Entity.Type)
+      | extend Value = case(
+          Kind =~ "account", iff(isnotempty(tostring(Entity.UPNSuffix)),
+              strcat(tostring(Entity.Name), "@", tostring(Entity.UPNSuffix)), tostring(Entity.Name)),
+          Kind =~ "ip", tostring(Entity.Address),
+          Kind =~ "host", tostring(Entity.HostName),
+          Kind =~ "url", tostring(Entity.Url),
+          Kind =~ "dns", tostring(Entity.DomainName),
+          Kind =~ "filehash", tostring(Entity.Value),
+          Kind =~ "file", tostring(Entity.Name),
+          Kind =~ "process", tostring(Entity.CommandLine),
+          Kind =~ "mailbox", tostring(Entity.MailboxPrimaryAddress),
+          "")
+      | where isnotempty(Value)
+      | summarize Alerts = dcount(SystemAlertId), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by Kind, Value
+      | sort by Alerts desc, Kind asc
+
+  - name: Incidents
+    description: Sentinel incidents with the name, and who has them.
+    tables: [SecurityIncident]
+    query: |
+      SecurityIncident
+      | where Title contains alert
+      | summarize arg_max(TimeGenerated, Title, Severity, Status, Classification, Owner, CreatedTime, IncidentUrl) by IncidentNumber
+      | project CreatedTime, IncidentNumber, Title, Severity, Status, Classification, Owner = tostring(Owner.assignedTo), IncidentUrl
+      | sort by CreatedTime desc
+
+  - name: Alerts by day
+    description: Shows whether it started at the same time everywhere.
+    tables: [SecurityAlert]
+    query: |
+      SecurityAlert
+      | where AlertName contains alert or DisplayName contains alert
+      | summarize Alerts = dcount(SystemAlertId) by Day = bin(TimeGenerated, 1d), AlertName
+      | sort by Day asc
