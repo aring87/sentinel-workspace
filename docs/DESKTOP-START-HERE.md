@@ -394,9 +394,10 @@ A hunt is a saved set of queries that run together. When several clients raise t
 4. Choose the next hunt, or switch to **One query** and write your own. It runs on all of them at once.
 
 The other hunts are **Compromised account**, **Privileged role and sign-in method changes**, **New user
-assigned to privileged role**, **IP, domain and file hash sweep** and **Suspicious inbox rules**. For a new admin role, the
-[playbook](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md) says how to judge the
-results and what to do next. Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
+assigned to privileged role**, **Malicious URL click**, **IP, domain and file hash sweep** and **Suspicious inbox rules**.
+Two have a playbook that says how to judge the results and what to do next:
+[a new admin role](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-PRIVILEGED-ROLE.md) and
+[a malicious URL click](https://github.com/aring87/sentinel-workspace/blob/main/docs/PLAYBOOK-MALICIOUS-URL-CLICK.md). Paste lists of addresses, domains or hashes as they are, including 1.2.3[.]4 and hxxps://.
 **View queries** shows what a hunt runs.
 
 **What a square says.** A red number is how many rows were found (**+** means there are more). **0** means

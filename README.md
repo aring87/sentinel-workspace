@@ -85,7 +85,8 @@ Nothing in the app changes a live rule directly.
   its results are a grid of clients against queries, clients with hits first, and a client that doesn't
   send the logs says **No data**, not 0. **Tick clients with hits** narrows the next query or hunt to
   them. It comes with hunts for the same alert at several clients, a compromised account, privileged role
-  and sign-in method changes, a new user in a privileged role ([playbook](docs/PLAYBOOK-PRIVILEGED-ROLE.md)), an IP, domain
+  and sign-in method changes, a new user in a privileged role ([playbook](docs/PLAYBOOK-PRIVILEGED-ROLE.md)),
+  a malicious URL click ([playbook](docs/PLAYBOOK-MALICIOUS-URL-CLICK.md)), an IP, domain
   and file hash sweep, and suspicious inbox rules; [write your own](docs/HUNTS.md) as YAML files. One
   sign-in to the managing tenant reaches every Lighthouse-delegated client, and those the library
   doesn't have yet are listed too; a client that fails is named
