@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from sentinel_app import desktop_app as ui
+from sentinel_app import catalog_page, drift_page, rules_page
 from sentinel_app import ui_kit as kit
 from sentinel_app.repository_catalog import catalog
+from roomy_screen import roomy_window
 from test_repository_catalog import fixtures
 
 
@@ -22,6 +24,17 @@ def library():
                                                            azure=dict(workspace_name="other-law"),
                                                            rules=[dict(path="rules/sentinel/zeta.yml")])).encode()
     return catalog(files, "synthetic", "one")
+
+
+def stop_layout_loop(tree, limit=60):
+    """Watch a kit.table for a layout that never settles. root.update() wouldn't return from one, so past
+    ``limit`` size changes the scrollbars stop following the table, which ends it. Returns the sizes seen."""
+    sizes = []
+    def seen(event):
+        sizes.append((event.width, event.height))
+        if len(sizes) == limit: tree.configure(yscrollcommand="", xscrollcommand="")
+    tree.bind("<Configure>", seen, add="+")
+    return sizes
 
 
 class CatalogPageTests(unittest.TestCase):
@@ -69,6 +82,48 @@ class CatalogPageTests(unittest.TestCase):
         self.root = tk.Tk(); self.root.withdraw(); self.app = ui.App(self.root); self.root.update()
         self.page = self.app.catalog_page
         self.assertEqual(self.page.scope.get(), "Baseline")
+
+    def test_first_client_opens_when_the_details_are_at_the_overrides_threshold(self):
+        # The app froze here at its default size. Taller, so the details need no scrollbar of their own.
+        roomy_window(self.root); self.root.geometry(f"{kit.px(1360)}x{kit.px(1200)}"); self.root.deiconify()
+        self.app.show_page("rules"); self.app.rule_view.set("repository")
+        files = fixtures()
+        for name in "abc":
+            files[f"rules/sentinel/{name}.yml"] = json.dumps(dict(id=name * 8 + "-2222-4222-8222-222222222222", name=name,
+                                                                  severity="High", enabled=True)).encode()
+        files["clients/aaa/workspace.yml"] = json.dumps(dict(
+            version=1, target="aaa-primary", client="aaa", enabled=True, azure=dict(workspace_name="aaa-law"),
+            rules=[dict(path=f"rules/sentinel/{name}.yml") for name in "abc"])).encode()
+        self.page.view.set("Clients"); self.page.snapshot = catalog(files, "synthetic", "one")
+        self.page.render(); self.root.update()
+        # 4 px over the threshold: wide enough for the column, but not beside a scrollbar.
+        table = self.page.detail_area.canvas.winfo_width() - kit.px(12) - 2
+        self.page.split.sashpos(0, self.page.split.sashpos(0) + table - kit.px(364)); self.root.update()
+        sizes = stop_layout_loop(self.page.assigned)
+        self.page.tree.selection_set("0"); self.page.selected(); self.root.update()
+        self.assertEqual(len(self.assigned()), 3)
+        self.assertLess(len(sizes), 60, "The layout never settles: " + str(sizes[-4:]))
+        self.assertAlmostEqual(self.page.assigned_frame.winfo_width() - 2, kit.px(364), delta=1)
+        self.assertIn("overrides", self.page.assigned["displaycolumns"])
+
+    def test_lists_settle_at_every_optional_column_threshold(self):
+        self.root.deiconify()
+        for module in (catalog_page, rules_page, drift_page):
+            for need in sorted(set(module.OPTIONAL.values())):
+                for width in (kit.px(need), kit.px(need + 4), kit.px(need + 8)):
+                    with self.subTest(module.__name__, width=width):
+                        window = tk.Toplevel(self.root); host = tk.Frame(window); host.pack(); host.pack_propagate(False)
+                        frame, tree, _ = kit.table(host, module.COLUMNS, height=3)
+                        rules_page.fit_columns(tree, module.OPTIONAL); sizes = stop_layout_loop(tree)
+                        for index in range(8): tree.insert("", "end", values=[index] * len(module.COLUMNS))
+                        # Just tall enough for the rows, so a horizontal scrollbar would hide the last one.
+                        row = int(self.root.tk.call("ttk::style", "lookup", "Treeview", "-rowheight"))
+                        host.configure(width=width + 2, height=tree.winfo_reqheight() + 5 * row + 2)
+                        frame.pack(fill="both", expand=True); self.root.update()
+                        self.assertLess(len(sizes), 60, "The layout never settles: " + str(sizes[-4:]))
+                        shown = {key for key, least in module.OPTIONAL.items() if width >= kit.px(least)}
+                        self.assertEqual(shown, set(tree["displaycolumns"]) & set(module.OPTIONAL))
+                        window.destroy()
 
     def test_filter_and_assignment_state(self):
         self.page.view.set("Clients")

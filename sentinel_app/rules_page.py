@@ -116,10 +116,11 @@ def flow(bar, item, column, room=220):
 
 
 def fit_columns(tree, needs):
-    """Show an optional column only while the table is at least ``needs[key]`` (96-DPI px) wide;
-    the other columns always show. Each time the shown columns change, the stretching ones take up
-    the difference, so the columns fill the table exactly: a Treeview shares out only later size
-    changes, and leaves a column it gains (or a first layout narrower than its columns) as overflow."""
+    """Show an optional column only while the table (one made by kit.table) is at least ``needs[key]``
+    (96-DPI px) wide, counting its vertical scrollbar; the other columns always show. Each time the
+    shown columns change, the stretching ones take up the difference, so the columns fill the table
+    exactly: a Treeview shares out only later size changes, and leaves a column it gains (or a first
+    layout narrower than its columns) as overflow."""
     keys, shown = tuple(tree["columns"]), [None]
     def fit():
         if not tree.winfo_exists(): return
@@ -132,7 +133,11 @@ def fit_columns(tree, needs):
             new = max(int(tree.column(key, "minwidth")), width + spare // (len(stretchy) - index))
             tree.column(key, width=new); spare -= new - width
     def update(event):
-        visible = tuple(key for key in keys if event.width >= px(needs.get(key, 0)))
+        # The frame's width, not the Treeview's own: that one changes as the vertical scrollbar comes and
+        # goes, and near a threshold each change of columns moved the bars again, so the layout never settled
+        # and the app froze.
+        width = tree.master.winfo_width() - 2 * int(tree.master.cget("highlightthickness"))
+        visible = tuple(key for key in keys if width >= px(needs.get(key, 0)))
         if visible != shown[0]:
             shown[0] = visible
             tree.configure(displaycolumns=visible)
