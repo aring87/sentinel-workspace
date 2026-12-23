@@ -311,6 +311,9 @@ class PageTests(Offline):
         self.assertEqual(self.page.status(self.page.targets["Gamma Ltd"])[0], "Not in library")
         self.run_query(); self.assertEqual(sorted(self.azure.sent), list("abcg"))
         self.assertIn(("Gamma Ltd", "g@example.com", "1"), self.rows())
+        place = dict(subscription_id="s", resource_group="rg", tenant_id="t")  # A client file may leave out where its workspace is.
+        self.assertEqual(fleet.placed(dict(azure=dict(workspace_id=IDS["g"].upper(), subscription_id="own")), [dict(client, **place)])["azure"],
+                         dict(workspace_id=IDS["g"].upper(), subscription_id="own", resource_group="rg", tenant_id="t", workspace_name="law-g"))
         self.assertEqual([row["target"] for row in fleet.delegated([client, dict(client, workspace="two", workspace_id="y")], [])],
                          ["law-g / Gamma Ltd", "two / Gamma Ltd"])
 

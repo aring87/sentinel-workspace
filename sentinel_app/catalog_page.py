@@ -361,10 +361,14 @@ class CatalogPage:
         row = self.selected_rule()
         if row is None:
             self.say("Choose Rules, then select one rule to edit."); return
+        self.edit(row)
+
+    def edit(self, row, note=None):
+        """Open ``row``, one of the loaded library's rules, in the Rule builder as an edit of its file."""
         source = None
         if self.snapshot.get("repository"):
             source = {"repository": self.snapshot["repository"], "revision": self.snapshot["revision"], "path": row["path"]}
-        if self.app.rule_builder.edit_rule(row["raw"], source=source):
+        if self.app.rule_builder.edit_rule(row["raw"], source=source, note=note):
             self.app.show_page("builder")
 
     def preview_problem(self):

@@ -11,12 +11,13 @@ SEVERITIES = ("Info", "Low", "Medium", "High")  # By the number QUERY gives them
 TABLE = "SecurityAlert"
 # Each alert once, at its latest state. What it names is joined on, so an alert that names nothing stays in the list.
 QUERY = """let Latest = materialize(SecurityAlert
-| summarize arg_max(TimeGenerated, AlertName, DisplayName, AlertSeverity, ProductName, Entities) by SystemAlertId
-| extend Title = iff(isempty(AlertName), DisplayName, AlertName));
+| summarize arg_max(TimeGenerated, AlertName, DisplayName, AlertSeverity, ProductName, Entities, ExtendedProperties) by SystemAlertId
+| extend Title = iff(isempty(AlertName), DisplayName, AlertName),
+    Rule = tolower(extract(@"Analytic Rule Ids[^0-9a-zA-Z]+([0-9a-fA-F-]{36})", 1, tostring(ExtendedProperties))));
 Latest
 | summarize Alerts = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
     Severity = max(case(AlertSeverity =~ "High", 3, AlertSeverity =~ "Medium", 2, AlertSeverity =~ "Low", 1, 0)),
-    Products = make_set(ProductName, 5) by Title
+    Products = make_set(ProductName, 5), Rules = make_set_if(Rule, isnotempty(Rule), 20) by Title
 | join kind=leftouter (
     Latest
     | mv-expand Entity = parse_json(Entities)
@@ -33,7 +34,7 @@ Latest
     | summarize Accounts = make_set_if(Value, Kind in ("account", "mailbox"), 200), Addresses = make_set_if(Value, Kind == "ip", 200),
         Domains = make_set_if(Value, Kind in ("url", "dns"), 200), Hashes = make_set_if(Value, Kind == "filehash", 200) by Title
   ) on Title
-| project Title, Alerts, FirstSeen, LastSeen, Severity, Products, Accounts, Addresses, Domains, Hashes
+| project Title, Alerts, FirstSeen, LastSeen, Severity, Products, Rules, Accounts, Addresses, Domains, Hashes
 | sort by Alerts desc"""
 NAMED = dict(user="Accounts", ip="Addresses", domain="Domains", hash="Hashes")  # A hunt input's type -> the column for it.
 
@@ -65,7 +66,7 @@ def moment(value):
 
 def group(results):
     """One dict for each alert title: title, severity (a number), alerts, first, last, products, clients {target: how many
-    alerts} and, for each of NAMED's types, the values a hunt can take. ``unnamed`` are accounts it can't: those given
+    alerts}, rules {ID of a Sentinel rule that raised it: the targets it did so at} and, for each of NAMED's types, the values a hunt can take. ``unnamed`` are accounts it can't: those given
     without a full sign-in name. The titles at most clients come first."""
     found = {}
     for target, result in results.items():
@@ -73,9 +74,10 @@ def group(results):
         for values in result["rows"]:
             row = dict(zip(result["columns"], values)); title = str(row.get("Title") or "").strip() or "(no title)"
             alert = found.setdefault(title.casefold(), dict(title=title, severity=0, alerts=0, first=None, last=None, products=[],
-                                                            clients={}, unnamed=[], **{kind: [] for kind in NAMED}))
+                                                            clients={}, rules={}, unnamed=[], **{kind: [] for kind in NAMED}))
             count = int(row.get("Alerts") or 0)
             alert["alerts"] += count; alert["clients"][target] = alert["clients"].get(target, 0) + count
+            for rule_id in _list(row.get("Rules")): alert["rules"].setdefault(rule_id.lower(), []).append(target)
             alert["severity"] = max(alert["severity"], min(int(row.get("Severity") or 0), len(SEVERITIES) - 1))
             for key, column, pick in (("first", "FirstSeen", min), ("last", "LastSeen", max)):
                 times = [time for time in (alert[key], moment(row.get(column))) if time is not None]
@@ -102,6 +104,16 @@ def fill(hunt, alert):
         if many: typed[key] = ", ".join(values[:hunts.MAX_VALUES])
         elif len(values) == 1: typed[key] = values[0]
     return {key: text for key, text in typed.items() if text}
+
+
+def copies(alert, ticked):
+    """[(rule ID, targets)] of the Sentinel rules behind ``alert``, the one at most clients first. Clients with a rule of
+    their own each have another ID. Only those at the ``ticked`` clients count, when any of them has one."""
+    found = {rule_id: [target for target in targets if target in ticked] for rule_id, targets in alert["rules"].items()}
+    found = {rule_id: targets for rule_id, targets in found.items() if targets} or alert["rules"]
+    most = lambda targets: sorted(targets, key=lambda target: (-alert["clients"].get(target, 0), target.casefold()))
+    return sorted(((rule_id, most(targets)) for rule_id, targets in found.items()),
+                  key=lambda item: (-len(item[1]), -sum(alert["clients"].get(target, 0) for target in item[1]), item[0]))
 
 
 def suggest(found, alert):

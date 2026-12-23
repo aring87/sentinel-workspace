@@ -3,6 +3,7 @@ import fnmatch
 import re
 import time
 import uuid
+from urllib.parse import quote
 from .desktop_backend import require, guid
 from .audit_evidence import Collector, CONFIGURATIONS, ARM
 
@@ -87,6 +88,18 @@ def read_rule(session, workspace, rule_id, api_version):
     require(isinstance(record, dict) and str(record.get("name", "")).rsplit("/", 1)[-1].lower() == rule_id.lower(),
             "Sentinel returned a different rule. Select Refresh, then try again.")
     return record
+
+def read_client_rule(session, workspace, rule_id, api_version):
+    """As read_rule, for a client other than the one selected on Connect: the rule is named by its full address, so nothing
+    switches the session's subscription. Read-only."""
+    require(isinstance(rule_id, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", rule_id), "Invalid rule ID.")
+    record = session.az("rest", "--method", "get", "--url", ARM + quote(workspace["resource_id"], safe="/") +
+                        "/providers/Microsoft.SecurityInsights/alertRules/" + rule_id.lower() + "?api-version=" + api_version,
+                        "--resource", ARM + "/")
+    require(isinstance(record, dict) and str(record.get("name", "")).rsplit("/", 1)[-1].lower() == rule_id.lower(),
+            "Sentinel returned a different rule.")
+    return record
+
 
 def rule_values(row):
     props = row.get("properties", {})
